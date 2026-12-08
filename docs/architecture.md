@@ -718,6 +718,7 @@ V1 完成时，以下场景必须走通：
 | 2026-12-08 | Tauri 2 + Rust Core + React/TS | 接受 Rust 开发成本，换取包体与移植性 |
 | 2026-12-08 | 完全重做，HMCL 仅行为参考 | 不使用 HMCLCore，不复制 HMCL 代码 |
 | 2026-12-08 | 包体识别支持标准包 + 完全 zip | 统一映射到 PackDescriptor |
+| 2026-12-08 | 首个包体识别器支持 Modrinth `.mrpack` | 只读中央目录与清单，不执行安装；已接入 UI 与 CLI |
 | 2026-12-08 | 加载器差异收敛到 LoaderProvider | 启动引擎只认 LaunchPlan |
 
 ## 19. 后续扩展（非 V1）

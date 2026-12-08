@@ -7,12 +7,17 @@ import {
   type ReactNode,
 } from "react";
 import {
+  choosePackFile,
   getLauncherStatus,
+  inspectPack,
   isTauriRuntime,
   launchGame,
   prepareGame,
   subscribeToLauncherEvents,
   type LauncherStatus,
+  type LoaderKind,
+  type PackFormat,
+  type PackInspection,
   type StageKind,
   type StageLevel,
   type StagePayload,
@@ -139,6 +144,11 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [pid, setPid] = useState<number | null>(null);
+  const [packBusy, setPackBusy] = useState(false);
+  const [packInspection, setPackInspection] = useState<PackInspection | null>(
+    null,
+  );
+  const closePackInspection = useCallback(() => setPackInspection(null), []);
 
   const pushActivity = useCallback(
     (stage: StageKind, message: string, level: StageLevel = "info") => {
@@ -260,6 +270,36 @@ export default function App() {
     } finally {
       setBusy(null);
       setPhase("idle");
+    }
+  };
+
+  const handleInspectPack = async () => {
+    if (!tauriRuntime || packBusy) {
+      return;
+    }
+
+    setPackBusy(true);
+    setError(null);
+
+    try {
+      const path = await choosePackFile();
+      if (!path) {
+        return;
+      }
+
+      const inspection = await inspectPack(path);
+      setPackInspection(inspection);
+      pushActivity(
+        "checking",
+        `已识别整合包：${inspection.name} ${inspection.version}`,
+        "success",
+      );
+    } catch (reason) {
+      const message = errorMessage(reason);
+      setError(message);
+      pushActivity("error", message, "error");
+    } finally {
+      setPackBusy(false);
     }
   };
 
@@ -422,6 +462,25 @@ export default function App() {
                   </>
                 )}
               </button>
+
+              <button
+                className="button button-secondary"
+                type="button"
+                onClick={handleInspectPack}
+                disabled={!tauriRuntime || packBusy}
+              >
+                {packBusy ? (
+                  <>
+                    <Spinner />
+                    正在识别
+                  </>
+                ) : (
+                  <>
+                    <PackageIcon />
+                    识别整合包
+                  </>
+                )}
+              </button>
             </div>
 
             {!javaAvailable && status && (
@@ -580,6 +639,13 @@ export default function App() {
         </aside>
       </main>
 
+      {packInspection && (
+        <PackDialog
+          inspection={packInspection}
+          onClose={closePackInspection}
+        />
+      )}
+
       <footer className="footer">
         <span>
           Mossbridge {status?.launcherVersion ?? "0.1.0"} · 非官方私人服务器客户端
@@ -588,6 +654,196 @@ export default function App() {
       </footer>
     </div>
   );
+}
+
+const FORMAT_LABELS: Record<PackFormat, string> = {
+  modrinth: "Modrinth .mrpack",
+};
+
+const LOADER_LABELS: Record<LoaderKind, string> = {
+  vanilla: "Vanilla",
+  fabric: "Fabric",
+  quilt: "Quilt",
+  forge: "Forge",
+  neoForge: "NeoForge",
+};
+
+function PackDialog({
+  inspection,
+  onClose,
+}: {
+  inspection: PackInspection;
+  onClose: () => void;
+}) {
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeButtonRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [onClose]);
+
+  const loader = inspection.loader
+    ? `${LOADER_LABELS[inspection.loader.kind]} ${inspection.loader.version}`
+    : "Vanilla";
+  const confidence = Math.round(inspection.confidence * 100);
+  const missing = inspection.missing.map((item) =>
+    item === "dependencies.minecraft" ? "Minecraft 版本" : item,
+  );
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <section
+        className="pack-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="pack-dialog-title"
+        aria-describedby="pack-dialog-description"
+      >
+        <header className="pack-dialog-header">
+          <div>
+            <span className="pack-format-badge">
+              {FORMAT_LABELS[inspection.format]}
+            </span>
+            <h2 id="pack-dialog-title">{inspection.name}</h2>
+            <p>
+              {inspection.version} · {inspection.fileName}
+            </p>
+          </div>
+          <button
+            ref={closeButtonRef}
+            className="pack-dialog-close"
+            type="button"
+            aria-label="关闭整合包识别结果"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </header>
+
+        <div className="pack-confidence">
+          <span className="pack-confidence-mark" />
+          已识别
+          <span>{confidence}% 置信度</span>
+        </div>
+
+        <dl className="pack-stats">
+          <PackMetric
+            label="Minecraft"
+            value={inspection.gameVersion ?? "未声明"}
+          />
+          <PackMetric label="加载器" value={loader} />
+          <PackMetric
+            label="远程文件"
+            value={`${inspection.fileCount} 个 · ${formatBytes(
+              inspection.totalDownloadBytes,
+            )}`}
+          />
+          <PackMetric
+            label="客户端可用"
+            value={`${inspection.clientFileCount} / ${inspection.fileCount}`}
+          />
+          <PackMetric
+            label="哈希校验"
+            value={`${inspection.hashedFileCount} / ${inspection.fileCount}`}
+          />
+          <PackMetric
+            label="覆盖文件"
+            value={`${inspection.overrideCount} 个`}
+          />
+        </dl>
+
+        <div className="pack-source-row">
+          <span>下载源</span>
+          <strong title={inspection.downloadHosts.join(", ")}>
+            {inspection.downloadHosts.length > 0
+              ? inspection.downloadHosts.join(", ")
+              : "无远程下载"}
+          </strong>
+        </div>
+
+        {missing.length > 0 && (
+          <div className="pack-missing">
+            <span>待确认</span>
+            <p>{missing.join("、")}</p>
+          </div>
+        )}
+
+        {inspection.warnings.length > 0 && (
+          <div className="pack-warnings">
+            <div className="pack-warnings-title">
+              <WarningIcon />
+              识别提示
+            </div>
+            <ul>
+              {inspection.warnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <footer className="pack-dialog-footer">
+          <p id="pack-dialog-description">
+            当前只完成包体识别，尚未安装到游戏实例。识别过程只读取 ZIP
+            清单，不执行包内文件。
+          </p>
+          <button
+            className="button button-primary"
+            type="button"
+            onClick={onClose}
+          >
+            完成
+          </button>
+        </footer>
+      </section>
+    </div>
+  );
+}
+
+function PackMetric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="pack-stat">
+      <dt>{label}</dt>
+      <dd>{value}</dd>
+    </div>
+  );
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+
+  const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(digits)} ${units[unitIndex]}`;
 }
 
 function StatusPill({
@@ -685,6 +941,15 @@ function DownloadIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path d="M12 3v11m0 0 4-4m-4 4-4-4M5 17v3h14v-3" />
+    </svg>
+  );
+}
+
+function PackageIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="m4 7 8-4 8 4-8 4-8-4Z" />
+      <path d="M4 7v10l8 4 8-4V7M12 11v10" />
     </svg>
   );
 }

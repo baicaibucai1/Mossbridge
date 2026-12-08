@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 
 declare global {
   interface Window {
@@ -31,6 +32,38 @@ export interface LaunchRequest {
 
 export interface LaunchStarted {
   pid: number;
+}
+
+export type PackFormat = "modrinth";
+export type LoaderKind =
+  | "vanilla"
+  | "fabric"
+  | "quilt"
+  | "forge"
+  | "neoForge";
+
+export interface PackLoader {
+  kind: LoaderKind;
+  version: string;
+}
+
+export interface PackInspection {
+  path: string;
+  fileName: string;
+  format: PackFormat;
+  name: string;
+  version: string;
+  gameVersion: string | null;
+  loader: PackLoader | null;
+  fileCount: number;
+  clientFileCount: number;
+  hashedFileCount: number;
+  totalDownloadBytes: number;
+  overrideCount: number;
+  downloadHosts: string[];
+  confidence: number;
+  missing: string[];
+  warnings: string[];
 }
 
 export type StageKind =
@@ -86,6 +119,34 @@ export async function prepareGame(): Promise<PreparedGame> {
   }
 
   return invoke<PreparedGame>("prepare_game");
+}
+
+export async function choosePackFile(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("整合包识别需要在桌面应用中使用");
+  }
+
+  const selected = await open({
+    title: "选择 Minecraft 整合包",
+    multiple: false,
+    directory: false,
+    filters: [
+      {
+        name: "Modrinth 整合包 (.mrpack)",
+        extensions: ["mrpack"],
+      },
+    ],
+  });
+
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function inspectPack(path: string): Promise<PackInspection> {
+  if (!isTauriRuntime()) {
+    throw new Error("整合包识别需要在桌面应用中使用");
+  }
+
+  return invoke<PackInspection>("inspect_pack_file", { path });
 }
 
 export async function launchGame(

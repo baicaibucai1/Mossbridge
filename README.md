@@ -11,7 +11,7 @@
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：安装版首页、Java 21 检测、客户端检查/安装、启动状态与日志事件、离线用户名启动
+- 当前能力：安装版首页、Java 21 检测、客户端检查/安装、Modrinth `.mrpack` 识别、启动状态与日志事件、离线用户名启动
 - 安装包：`target/release/bundle/nsis/Mossbridge_0.1.0_x64-setup.exe`
 - 最后更新：2026-12-08
 
@@ -63,9 +63,12 @@ CLI 仍可用于独立验证 Core：
 cargo build --workspace --offline
 target\debug\launcher-cli.exe doctor
 target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048
+target\debug\launcher-cli.exe pack inspect <file.mrpack>
 ```
 
 首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。当前使用离线用户名，不代表微软登录已经完成。
+
+整合包识别目前支持 Modrinth `.mrpack`，会读取 `modrinth.index.json`，解析 Minecraft/加载器版本、文件哈希、下载源、`env` 标记与 `overrides`，并拒绝路径穿越、重复路径、符号链接和 Windows 保留设备名。识别阶段不会解压或执行包内文件。
 
 测试或迁移时可以用 `MOSSBRIDGE_HOME`（兼容 `MC_LAUNCHER_HOME`）覆盖游戏数据根目录。
 
@@ -77,4 +80,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-按 `docs/spike-plan.md` 继续完成 Java 自动安装、包体识别/导入、微软登录和整合包导出。
+按 `docs/spike-plan.md` 继续完成 Java 自动安装、整合包安装/校验、CurseForge 与完全 zip 识别、微软登录和整合包导出。

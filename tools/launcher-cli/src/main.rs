@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use launcher_core::{
-    GamePaths, LaunchConfig, detect_java, http, inspect_java, install_version, launch,
+    GamePaths, LaunchConfig, detect_java, http, inspect_java, inspect_pack, install_version, launch,
 };
 use std::collections::HashMap;
 use std::env;
@@ -30,6 +30,7 @@ fn run() -> Result<()> {
         "doctor" => doctor(&args),
         "install" => install(&args),
         "launch" => launch_command(&args),
+        "pack" => pack_command(&args),
         "run" => run_command(&args),
         "help" | "--help" | "-h" => {
             print_help();
@@ -37,6 +38,37 @@ fn run() -> Result<()> {
         }
         other => bail!("unknown command: {other} (use --help)"),
     }
+}
+
+fn pack_command(args: &[String]) -> Result<()> {
+    let Some(subcommand) = args.first() else {
+        bail!("missing pack subcommand (use `pack inspect <file.mrpack>`)");
+    };
+
+    match subcommand.as_str() {
+        "inspect" => pack_inspect(&args[1..]),
+        other => bail!("unknown pack subcommand: {other}"),
+    }
+}
+
+fn pack_inspect(args: &[String]) -> Result<()> {
+    let path = match args {
+        [path] if !path.starts_with("--") => PathBuf::from(path),
+        _ => {
+            let flags = parse_flags(args)?;
+            let path = flags
+                .get("path")
+                .context("missing --path value for pack inspect")?;
+            PathBuf::from(path)
+        }
+    };
+
+    let descriptor = inspect_pack(&path)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&descriptor).context("serialize pack descriptor")?
+    );
+    Ok(())
 }
 
 fn install(args: &[String]) -> Result<()> {
@@ -174,6 +206,7 @@ Commands:
   launch   [--version 1.21.1] [--root <dir>] [--java <path>]
            [--username <name>] [--memory <mb>] [--width <px>] [--height <px>]
            [--server <host:port>] [--game-dir <dir>]
+  pack inspect <file.mrpack|zip>
   run      same as launch
 
 Defaults:

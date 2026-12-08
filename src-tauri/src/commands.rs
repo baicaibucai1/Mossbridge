@@ -1,5 +1,8 @@
 use crate::{AppState, mark_idle, try_mark_busy};
-use launcher_core::{GamePaths, LaunchConfig, detect_java, http, install_version, launch};
+use launcher_core::{
+    GamePaths, LaunchConfig, LoaderRef, PackFormat, detect_java, http, inspect_pack,
+    install_version, launch,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -41,6 +44,27 @@ pub struct LaunchStarted {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackInspection {
+    path: String,
+    file_name: String,
+    format: PackFormat,
+    name: String,
+    version: String,
+    game_version: Option<String>,
+    loader: Option<LoaderRef>,
+    file_count: usize,
+    client_file_count: usize,
+    hashed_file_count: usize,
+    total_download_bytes: u64,
+    override_count: usize,
+    download_hosts: Vec<String>,
+    confidence: f32,
+    missing: Vec<String>,
+    warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct StagePayload {
     stage: String,
     message: String,
@@ -72,6 +96,59 @@ pub fn get_launcher_status(app: AppHandle, state: State<'_, AppState>) -> Launch
         java_version: java.map(|runtime| runtime.version),
         game_version: GAME_VERSION.to_string(),
     }
+}
+
+#[tauri::command]
+pub async fn inspect_pack_file(path: String) -> Result<PackInspection, String> {
+    let path = PathBuf::from(path);
+    if path.as_os_str().is_empty() {
+        return Err("整合包路径为空".to_string());
+    }
+
+    let display_path = path.to_string_lossy().into_owned();
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("未命名整合包")
+        .to_string();
+    let descriptor = tauri::async_runtime::spawn_blocking(move || inspect_pack(&path))
+        .await
+        .map_err(|error| format!("整合包识别任务失败: {error}"))?
+        .map_err(|error| format!("整合包识别失败: {error:#}"))?;
+
+    log::info!(
+        "inspected modpack {}: format={:?}, files={}, overrides={}",
+        display_path,
+        descriptor.format,
+        descriptor.files.len(),
+        descriptor.overrides.len()
+    );
+
+    let file_count = descriptor.files.len();
+    let client_file_count = descriptor.client_file_count();
+    let hashed_file_count = descriptor.hashed_file_count();
+    let total_download_bytes = descriptor.total_download_bytes();
+    let override_count = descriptor.overrides.len();
+    let download_hosts = descriptor.download_hosts();
+
+    Ok(PackInspection {
+        path: display_path,
+        file_name,
+        format: descriptor.format,
+        name: descriptor.name,
+        version: descriptor.version,
+        game_version: descriptor.game_version,
+        loader: descriptor.loader,
+        file_count,
+        client_file_count,
+        hashed_file_count,
+        total_download_bytes,
+        override_count,
+        download_hosts,
+        confidence: descriptor.confidence,
+        missing: descriptor.missing,
+        warnings: descriptor.warnings,
+    })
 }
 
 #[tauri::command]

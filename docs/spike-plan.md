@@ -22,6 +22,12 @@
   - 解析 `java -version`，只接受 Java 21+
   - UI 缺少 Java 时禁用启动并显示提示
   - 尚未实现 Java 运行时自动下载、注册表扫描和常见安装路径发现
+- S3 包体识别：部分完成（2026-12-08）
+  - 已支持 Modrinth `.mrpack`：读取 ZIP 中央目录与 `modrinth.index.json`，还原名称、版本、Minecraft、加载器、文件、下载源和 overrides
+  - 已接入桌面 UI 文件选择与识别结果对话框；识别阶段不解压、不执行包内文件
+  - 已校验路径穿越、大小写冲突/重复路径、符号链接、Windows 保留设备名、无效下载协议和哈希格式
+  - CLI：`target\debug\launcher-cli.exe pack inspect <file.mrpack>`
+  - 尚未实现 CurseForge、MultiMC/Prism、完全 zip 识别以及安装计划执行
 - S6 Tauri 薄壳：进行中（2026-12-08）
   - 首页、设置、运行记录、准备与启动按钮已接入
   - `launcher://stage` 与 `launcher://exited` 事件已接通
@@ -32,7 +38,7 @@
   - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
   - 当前桌面端为单实例目录，后续迁移到 `instances/<id>/minecraft`
   - 安装版不会打包完整 JRE，Java 自动安装尚未实现
-- 下一步：Java 自动安装，随后 S3 包体识别和导入
+- 下一步：Java 自动安装，随后执行 Modrinth 安装计划并补齐其他包体格式
 
 ## 1. 为什么先做 Spike
 
