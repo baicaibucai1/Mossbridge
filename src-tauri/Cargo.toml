@@ -1,0 +1,25 @@
+[package]
+name = "mossbridge-app"
+version = "0.1.0"
+description = "Private Minecraft Java server launcher"
+authors = ["Mossbridge contributors"]
+license = "MIT"
+repository = ""
+edition = "2024"
+rust-version = "1.92"
+
+[lib]
+name = "mossbridge_app_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+launcher-core = { path = "../crates/launcher-core" }
+log = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.13.0", features = [] }
+tauri-plugin-log = "2"

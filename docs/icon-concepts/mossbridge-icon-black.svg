@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile-black" x1="128" y1="96" x2="896" y2="928" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#000000"/>
+      <stop offset="1" stop-color="#0B1710"/>
+    </linearGradient>
+    <linearGradient id="top-black" x1="276" y1="260" x2="748" y2="512" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E3F7C7"/>
+      <stop offset="1" stop-color="#9CDA91"/>
+    </linearGradient>
+    <linearGradient id="left-black" x1="260" y1="408" x2="500" y2="782" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#4C845C"/>
+      <stop offset="1" stop-color="#234F37"/>
+    </linearGradient>
+    <linearGradient id="right-black" x1="536" y1="528" x2="766" y2="782" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#83BE7E"/>
+      <stop offset="1" stop-color="#438653"/>
+    </linearGradient>
+    <linearGradient id="mini-top-black" x1="692" y1="214" x2="756" y2="260" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F2F7C4"/>
+      <stop offset="1" stop-color="#D2E987"/>
+    </linearGradient>
+    <linearGradient id="mini-left-black" x1="684" y1="242" x2="720" y2="302" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7DA05B"/>
+      <stop offset="1" stop-color="#56743F"/>
+    </linearGradient>
+    <linearGradient id="mini-right-black" x1="728" y1="260" x2="766" y2="304" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#AFCB79"/>
+      <stop offset="1" stop-color="#819F55"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="44" y="44" width="936" height="936" rx="224" fill="url(#tile-black)"/>
+  <rect
+    x="66"
+    y="66"
+    width="892"
+    height="892"
+    rx="204"
+    fill="none"
+    stroke="#294536"
+    stroke-width="4"
+    opacity="0.88"
+  />
+
+  <path d="M512 226L786 384L512 542L238 384L512 226Z" fill="url(#top-black)"/>
+  <path d="M238 384L512 542V806L238 648V384Z" fill="url(#left-black)"/>
+  <path d="M786 384L512 542V806L786 648V384Z" fill="url(#right-black)"/>
+
+  <path d="M724 214L768 239L724 264L680 239L724 214Z" fill="url(#mini-top-black)"/>
+  <path d="M680 239L724 264V304L680 279V239Z" fill="url(#mini-left-black)"/>
+  <path d="M768 239L724 264V304L768 279V239Z" fill="url(#mini-right-black)"/>
+
+  <path d="M826 300L844 310L826 320L808 310L826 300Z" fill="#A7D287"/>
+  <rect x="857" y="263" width="12" height="12" rx="3" fill="#DFECAF"/>
+  <rect x="797" y="340" width="9" height="9" rx="2" fill="#78A77B"/>
+</svg>

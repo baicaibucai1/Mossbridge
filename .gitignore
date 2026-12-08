@@ -1,0 +1,15 @@
+/target
+**/target
+/dist
+/.tools
+/.minecraft-test
+/node_modules
+/src-tauri/gen/schemas
+/.browser-profiles
+/.playwright
+/.chrome-profile
+/.edge-profile
+*.log
+*.part-*
+Thumbs.db
+.DS_Store

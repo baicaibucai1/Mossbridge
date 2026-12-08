@@ -1,0 +1,185 @@
+use anyhow::{Context, Result, bail};
+use launcher_core::{
+    GamePaths, LaunchConfig, detect_java, http, inspect_java, install_version, launch,
+};
+use std::collections::HashMap;
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+const DEFAULT_VERSION: &str = "1.21.1";
+const DEFAULT_ROOT: &str = ".minecraft-test";
+const MINIMUM_JAVA_MAJOR: u32 = 21;
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    let command = if args.is_empty() {
+        "run".to_string()
+    } else {
+        args.remove(0)
+    };
+
+    match command.as_str() {
+        "doctor" => doctor(&args),
+        "install" => install(&args),
+        "launch" => launch_command(&args),
+        "run" => run_command(&args),
+        "help" | "--help" | "-h" => {
+            print_help();
+            Ok(())
+        }
+        other => bail!("unknown command: {other} (use --help)"),
+    }
+}
+
+fn install(args: &[String]) -> Result<()> {
+    let flags = parse_flags(args)?;
+    let version = flag(&flags, "version", DEFAULT_VERSION);
+    let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
+    let paths = GamePaths::new(root);
+    let client = http::client()?;
+    let installed = install_version(&client, &paths, &version)?;
+    println!(
+        "Installed {} at {} ({} classpath entries)",
+        installed.id,
+        paths.display_root().display(),
+        installed.classpath.len()
+    );
+    Ok(())
+}
+
+fn launch_command(args: &[String]) -> Result<()> {
+    let flags = parse_flags(args)?;
+    let version = flag(&flags, "version", DEFAULT_VERSION);
+    let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
+    let paths = GamePaths::new(root);
+    let username = flag(&flags, "username", "Player");
+    let java = find_java(flags.get("java").map(String::as_str))?;
+    let memory_mb = flag(&flags, "memory", "2048")
+        .parse::<u32>()
+        .context("--memory must be a number")?;
+    let width = flag(&flags, "width", "854")
+        .parse::<u32>()
+        .context("--width must be a number")?;
+    let height = flag(&flags, "height", "480")
+        .parse::<u32>()
+        .context("--height must be a number")?;
+    let game_dir = flags
+        .get("game-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.display_root().to_path_buf());
+    let server = flags.get("server").cloned();
+
+    let client = http::client()?;
+    let installed = install_version(&client, &paths, &version)?;
+
+    let config = LaunchConfig {
+        java,
+        username,
+        uuid: flags.get("uuid").cloned(),
+        memory_mb,
+        width,
+        height,
+        game_dir,
+        server,
+    };
+
+    let mut child = launch(&installed, &paths, &config)?;
+    let status = child.wait().context("wait for Minecraft process")?;
+    println!("Minecraft exited with {status}");
+    Ok(())
+}
+
+fn run_command(args: &[String]) -> Result<()> {
+    launch_command(args)
+}
+
+fn doctor(args: &[String]) -> Result<()> {
+    let flags = parse_flags(args)?;
+    let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
+    let java = find_java(flags.get("java").map(String::as_str))?;
+
+    println!("java: {}", java.display());
+    let output = Command::new(&java)
+        .arg("-version")
+        .output()
+        .with_context(|| format!("run {}", java.display()))?;
+    print!("{}", String::from_utf8_lossy(&output.stderr));
+    println!("root: {}", root.display());
+    println!("default version: {DEFAULT_VERSION}");
+    Ok(())
+}
+
+fn find_java(explicit: Option<&str>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        let path = PathBuf::from(path);
+        if !path.is_file() {
+            bail!("--java path does not exist: {}", path.display());
+        }
+        let runtime =
+            inspect_java(&path).with_context(|| format!("inspect Java at {}", path.display()))?;
+        if runtime.major < MINIMUM_JAVA_MAJOR {
+            bail!(
+                "Java {} is too old; Minecraft 1.21.1 requires Java {MINIMUM_JAVA_MAJOR}+",
+                runtime.major
+            );
+        }
+        return Ok(runtime.path);
+    }
+
+    detect_java(&[PathBuf::from(".tools")], MINIMUM_JAVA_MAJOR)
+        .map(|runtime| runtime.path)
+        .map_err(|error| error.context("Java not found; pass --java <path-to-java.exe>"))
+}
+
+fn parse_flags(args: &[String]) -> Result<HashMap<String, String>> {
+    let mut flags = HashMap::new();
+    let mut index = 0;
+    while index < args.len() {
+        let argument = &args[index];
+        let Some(key) = argument.strip_prefix("--") else {
+            bail!("unexpected argument: {argument}");
+        };
+        index += 1;
+        let value = args
+            .get(index)
+            .with_context(|| format!("missing value for --{key}"))?;
+        flags.insert(key.to_string(), value.clone());
+        index += 1;
+    }
+    Ok(flags)
+}
+
+fn flag(flags: &HashMap<String, String>, key: &str, default: &str) -> String {
+    flags
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn print_help() {
+    println!(
+        r#"mossbridge-cli
+
+Commands:
+  doctor   [--java <path>] [--root <dir>]
+  install  [--version 1.21.1] [--root <dir>]
+  launch   [--version 1.21.1] [--root <dir>] [--java <path>]
+           [--username <name>] [--memory <mb>] [--width <px>] [--height <px>]
+           [--server <host:port>] [--game-dir <dir>]
+  run      same as launch
+
+Defaults:
+  version: 1.21.1
+  root:    .minecraft-test
+  java:    JAVA_HOME, PATH, then .tools/jre21
+"#
+    );
+}

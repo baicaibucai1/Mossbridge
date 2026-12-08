@@ -1,0 +1,276 @@
+use crate::arguments::{OsContext, collect_arguments};
+use crate::paths::GamePaths;
+use crate::version::InstalledVersion;
+use anyhow::{Context, Result};
+use md5::{Digest, Md5};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+
+#[derive(Clone, Debug)]
+pub struct LaunchConfig {
+    pub java: PathBuf,
+    pub username: String,
+    pub uuid: Option<String>,
+    pub memory_mb: u32,
+    pub width: u32,
+    pub height: u32,
+    pub game_dir: PathBuf,
+    pub server: Option<String>,
+}
+
+pub fn launch(
+    version: &InstalledVersion,
+    paths: &GamePaths,
+    config: &LaunchConfig,
+) -> Result<Child> {
+    let config = LaunchConfig {
+        game_dir: absolute_game_dir(&config.game_dir)?,
+        ..config.clone()
+    };
+    let config = &config;
+
+    fs::create_dir_all(&config.game_dir)
+        .with_context(|| format!("create game directory {}", config.game_dir.display()))?;
+    fs::create_dir_all(&version.natives_dir)
+        .with_context(|| format!("create natives directory {}", version.natives_dir.display()))?;
+
+    let uuid = config
+        .uuid
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| offline_uuid(&config.username));
+    let classpath = version
+        .classpath
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(GamePaths::classpath_separator());
+
+    let mut features = HashMap::new();
+    features.insert(
+        "has_custom_resolution".to_string(),
+        config.width > 0 && config.height > 0,
+    );
+    features.insert(
+        "has_quick_plays_support".to_string(),
+        config.server.is_some(),
+    );
+    features.insert(
+        "is_quick_play_multiplayer".to_string(),
+        config.server.is_some(),
+    );
+    features.insert("is_demo_user".to_string(), false);
+    features.insert("is_quick_play_singleplayer".to_string(), false);
+    features.insert("is_quick_play_realms".to_string(), false);
+
+    let quick_play_path = config.game_dir.join("quickPlay.log");
+    let substitutions =
+        launch_substitutions(version, paths, config, &uuid, &classpath, &quick_play_path);
+    let os = OsContext::default();
+
+    let mut jvm_args = vec![
+        format!("-Xmx{}M", config.memory_mb.max(512)),
+        format!("-Xms{}M", config.memory_mb.clamp(128, 512)),
+        "-Dfile.encoding=UTF-8".to_string(),
+    ];
+
+    if let Some(logging_config) = &version.logging_config {
+        jvm_args.push(format!(
+            "-Dlog4j.configurationFile={}",
+            logging_config.display()
+        ));
+    }
+
+    let jvm_section = version
+        .version_json
+        .get("arguments")
+        .and_then(|value| value.get("jvm"));
+    if let Some(jvm_section) = jvm_section {
+        jvm_args.extend(collect_arguments(
+            jvm_section,
+            &features,
+            &os,
+            &substitutions,
+        ));
+    } else if let Some(legacy_args) = version
+        .version_json
+        .get("minecraftArguments")
+        .and_then(Value::as_str)
+    {
+        // Legacy fallback. 1.21.1 uses arguments.jvm/game, but keeping this
+        // branch avoids a hard failure when old version JSON is tested.
+        let game_args = legacy_args
+            .split_whitespace()
+            .map(|value| crate::arguments::substitute(value, &substitutions))
+            .collect::<Vec<_>>();
+        jvm_args.push("-cp".to_string());
+        jvm_args.push(classpath.clone());
+        let main_class = required_str(&version.version_json, "mainClass")?;
+        return spawn_java(&config.java, &jvm_args, main_class, &game_args, config);
+    }
+
+    let game_section = version
+        .version_json
+        .get("arguments")
+        .and_then(|value| value.get("game"))
+        .context("version JSON has no arguments.game")?;
+    let game_args = collect_arguments(game_section, &features, &os, &substitutions);
+    let main_class = required_str(&version.version_json, "mainClass")?;
+
+    spawn_java(&config.java, &jvm_args, main_class, &game_args, config)
+}
+
+fn launch_substitutions(
+    version: &InstalledVersion,
+    paths: &GamePaths,
+    config: &LaunchConfig,
+    uuid: &str,
+    classpath: &str,
+    quick_play_path: &std::path::Path,
+) -> HashMap<String, String> {
+    let mut substitutions = HashMap::new();
+    substitutions.insert("natives_directory".into(), display(&version.natives_dir));
+    substitutions.insert("launcher_name".into(), crate::LAUNCHER_NAME.into());
+    substitutions.insert("launcher_version".into(), crate::LAUNCHER_VERSION.into());
+    substitutions.insert("classpath".into(), classpath.to_string());
+    substitutions.insert(
+        "classpath_separator".into(),
+        GamePaths::classpath_separator().to_string(),
+    );
+    substitutions.insert("library_directory".into(), display(&paths.libraries_dir()));
+    substitutions.insert("version_name".into(), version.id.clone());
+    substitutions.insert(
+        "version_type".into(),
+        version
+            .version_json
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("release")
+            .to_string(),
+    );
+    substitutions.insert("game_directory".into(), display(&config.game_dir));
+    substitutions.insert("assets_root".into(), display(&version.assets_dir));
+    substitutions.insert("game_assets".into(), display(&version.assets_dir));
+    substitutions.insert("assets_index_name".into(), version.asset_index_id.clone());
+    substitutions.insert("auth_player_name".into(), config.username.clone());
+    substitutions.insert("auth_uuid".into(), uuid.to_string());
+    substitutions.insert("auth_access_token".into(), "0".into());
+    substitutions.insert("clientid".into(), "0".into());
+    substitutions.insert("auth_xuid".into(), "0".into());
+    substitutions.insert("user_type".into(), "legacy".into());
+    substitutions.insert("resolution_width".into(), config.width.max(854).to_string());
+    substitutions.insert(
+        "resolution_height".into(),
+        config.height.max(480).to_string(),
+    );
+    substitutions.insert("quickPlayPath".into(), display(quick_play_path));
+    substitutions.insert(
+        "quickPlayMultiplayer".into(),
+        config.server.clone().unwrap_or_default(),
+    );
+    substitutions.insert("quickPlaySingleplayer".into(), String::new());
+    substitutions.insert("quickPlayRealms".into(), String::new());
+    substitutions
+}
+
+fn spawn_java(
+    java: &std::path::Path,
+    jvm_args: &[String],
+    main_class: &str,
+    game_args: &[String],
+    config: &LaunchConfig,
+) -> Result<Child> {
+    println!(
+        "Launching Minecraft with {} (memory {} MB)",
+        java.display(),
+        config.memory_mb.max(512)
+    );
+    if let Some(server) = &config.server {
+        println!("Quick play multiplayer: {server}");
+    }
+
+    let mut command = Command::new(java);
+    command
+        .args(jvm_args)
+        .arg(main_class)
+        .args(game_args)
+        .current_dir(&config.game_dir)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    command
+        .spawn()
+        .with_context(|| format!("spawn Java process {}", java.display()))
+}
+
+pub fn offline_uuid(username: &str) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(format!("OfflinePlayer:{username}").as_bytes());
+    let mut bytes: [u8; 16] = hasher.finalize().into();
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .with_context(|| format!("missing string field {key}"))
+}
+
+fn display(path: &std::path::Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn absolute_game_dir(path: &std::path::Path) -> Result<PathBuf> {
+    std::path::absolute(path)
+        .with_context(|| format!("resolve absolute game directory {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{absolute_game_dir, offline_uuid};
+    use std::path::Path;
+
+    #[test]
+    fn offline_uuid_is_stable_and_well_formed() {
+        let uuid = offline_uuid("Player");
+        assert_eq!(uuid, offline_uuid("Player"));
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(uuid.chars().nth(8), Some('-'));
+        assert_eq!(uuid.chars().nth(13), Some('-'));
+        assert_eq!(uuid.chars().nth(18), Some('-'));
+        assert_eq!(uuid.chars().nth(23), Some('-'));
+        assert_eq!(uuid.chars().nth(14), Some('3'));
+    }
+
+    #[test]
+    fn relative_game_dir_is_resolved_to_an_absolute_path() {
+        let resolved = absolute_game_dir(Path::new("relative-game-dir")).unwrap();
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with("relative-game-dir"));
+    }
+}

@@ -1,0 +1,201 @@
+# Mossbridge Spike 计划
+
+- 状态：进行中
+- 目标：在正式实现前验证最高风险的技术假设
+- 时间盒：1～2 周（按可投入时间调整）
+- 关联文档：[架构与 V1 范围](architecture.md)
+
+## 当前进度
+
+- S1 原版启动：已完成（2026-12-08）
+  - 目标：Minecraft 1.21.1 + Temurin JRE 21
+  - 已验证：干净目录安装、窗口标题 `Minecraft 1.21.1`、资源加载、声音与渲染初始化、正常退出码 0
+  - CLI 启动命令：`target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048`
+  - 质量门：`cargo fmt`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo test --workspace --offline`
+  - 已修复：相对游戏目录与 Java 工作目录叠加导致的嵌套目录问题
+- S0 Tauri 构建链：已完成（2026-12-08）
+  - Tauri 2 + React 19 + Vite 8 可构建、启动并生成 NSIS 安装包
+  - 安装包实测约 4.65 MiB，安装到当前用户并稳定打开窗口
+  - Tauri command 已向页面返回 Java、数据目录和版本状态
+- S2 Java 检测：部分完成（2026-12-08）
+  - 支持 `MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、`JAVA_HOME`、`PATH`、开发 `.tools` 和受管 runtime 目录
+  - 解析 `java -version`，只接受 Java 21+
+  - UI 缺少 Java 时禁用启动并显示提示
+  - 尚未实现 Java 运行时自动下载、注册表扫描和常见安装路径发现
+- S6 Tauri 薄壳：进行中（2026-12-08）
+  - 首页、设置、运行记录、准备与启动按钮已接入
+  - `launcher://stage` 与 `launcher://exited` 事件已接通
+  - 已生成 Windows NSIS 安装包
+  - 尚未使用 `tauri-specta` 生成类型，当前手写 TypeScript 契约
+- 已知边界：
+  - 当前仅验证离线用户名启动，尚未接入微软登录
+  - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
+  - 当前桌面端为单实例目录，后续迁移到 `instances/<id>/minecraft`
+  - 安装版不会打包完整 JRE，Java 自动安装尚未实现
+- 下一步：Java 自动安装，随后 S3 包体识别和导入
+
+## 1. 为什么先做 Spike
+
+这套架构最大的风险不是 UI，而是下面四件事：
+
+1. Rust 能否稳定完成 Java 进程、Windows API、文件事务和异步下载。
+2. Tauri 2 + Rust Core + React 的 IPC、事件和构建链是否顺畅。
+3. 包体识别能否覆盖真实的标准包和完全 zip。
+4. Forge/NeoForge installer 能否被受控调用并生成可启动的实例。
+
+Spike 只回答这些问题，不追求完整 UI，也不追求所有包格式。
+
+## 2. Spike 交付物
+
+建议先建立最小工作区：
+
+```text
+src/                          # React + Vite 最小页面
+src-tauri/
+  Cargo.toml                  # workspace
+  src/                        # Tauri commands
+  crates/
+    launcher-core/
+    launcher-windows/
+tools/
+  launcher-cli/
+tests/fixtures/packs/
+```
+
+CLI 先提供这些命令：
+
+```text
+launcher-cli java list
+launcher-cli version install vanilla <version>
+launcher-cli launch --instance <path>
+launcher-cli pack inspect <zip>
+launcher-cli pack install <zip> --target <path>
+launcher-cli auth login
+```
+
+## 3. Spike 任务
+
+### S0. 工作区与构建链
+
+- Tauri 2 + React + TypeScript 能启动空白窗口。
+- Rust workspace 能同时构建 `launcher-core`、`launcher-windows`、`launcher-cli`。
+- `cargo fmt`、`cargo clippy`、`cargo test` 可运行。
+- `pnpm lint`、`pnpm test`、`pnpm tauri build` 可运行。
+- 生成一个 Windows 安装包或 portable 包。
+
+退出条件：命令行一条命令能构建，Tauri 窗口能打开。
+
+### S1. 原版启动
+
+- 以 **Minecraft 1.21.1 + Java 21** 为首个目标。
+- 解析 Mojang version manifest。
+- 下载 client jar、libraries、assets、natives。
+- 生成 classpath、JVM 参数、游戏参数。
+- 在 CLI 中启动一个原版实例。
+- 捕获 stdout/stderr，游戏能进入主菜单。
+
+退出条件：干净目录中，从零安装并启动 1.21.1。
+
+### S2. Java 检测
+
+- 检测 `JAVA_HOME`、注册表、常见安装路径。
+- 执行 `java -version`，解析主版本。
+- 根据 Minecraft 版本选择 Java 8/17/21。
+- 没有合适 Java 时给出明确错误，不崩溃。
+
+退出条件：在未安装 Java 的机器上，能正确报错或引导安装。
+
+### S3. 包体识别
+
+准备真实样本：
+
+- 一个 CurseForge `manifest.json` 包
+- 一个 Modrinth `.mrpack`
+- 一个完全实例 zip
+- 一个损坏 zip（路径穿越或缺失 manifest）
+
+实现：
+
+- 只读 zip 中央目录
+- 剥掉单一顶层目录
+- 识别格式、游戏版本、加载器
+- 输出 `PackDescriptor` JSON
+- 置信度不足时返回 `missing`，不猜
+
+退出条件：四个样本都能得到预期结果，损坏样本被拒绝。
+
+### S4. 微软登录
+
+- 自有 Azure 应用注册。
+- 设备码流程获取 Microsoft token。
+- 完成 Xbox Live → XSTS → Minecraft Services 链路。
+- 获取 Minecraft profile（UUID、name）。
+- 刷新 token，令牌存系统凭据库。
+- 日志不出现 token。
+
+退出条件：CLI 登录后能拿到有效 profile，重启后能刷新。
+
+### S5. Forge/NeoForge
+
+只针对服务器实际使用的精确版本：
+
+- 下载 installer。
+- 在临时目录运行 installer。
+- 解析 `install_profile.json` 和生成的 version JSON。
+- 处理 processors（如果 installer 未完成）。
+- 校验输出文件。
+- 生成 `LaunchPlan` 并启动。
+
+退出条件：指定版本能安装、启动、进入主菜单。
+
+如果这一项在时间盒内无法稳定，记录具体阻塞点，不要用“再试几天”掩盖风险。
+
+### S6. Tauri 薄壳
+
+- 首页显示 Java 状态、实例状态、启动按钮。
+- Tauri command 调用 Core，事件回传进度。
+- 使用 `tauri-specta` 生成 TypeScript 类型。
+- 前端不直接访问文件系统或启动进程。
+
+退出条件：点击按钮能触发 CLI 已验证的启动流程，进度可见。
+
+## 4. 退出标准
+
+Spike 通过的最低标准：
+
+- S0、S1、S2、S3、S4 全部通过。
+- S5 至少跑通服务器实际使用的加载器。
+- 关键路径没有把逻辑写进 Tauri command。
+- 没有复制 HMCL 代码或资源。
+- 形成一份“继续 / 调整 / 回退”的结论。
+
+## 5. 回退条件
+
+如果出现以下情况，暂停正式实现并重新评估：
+
+- Rust 在进程树、异步下载、Windows API 上反复卡住，时间盒内无法稳定。
+- Tauri 2 的 IPC/事件/打包在目标 Windows 环境不可接受。
+- Forge/NeoForge 安装无法在受控流程中稳定完成。
+- 包体识别需要大量格式特判，说明 V1 范围过大。
+
+回退不等于推翻产品：
+
+- 包格式、`PackDescriptor`、`InstallPlan`、`LaunchPlan` 可以保留。
+- 可切换到 C#/WPF，或缩小 V1 加载器范围。
+
+## 6. 不在 Spike 内
+
+- 完整 UI 设计
+- 多实例管理
+- 自动更新器
+- 安卓
+- 模组市场
+- 全套错误提示
+- 性能优化
+
+## 7. Spike 结束后的动作
+
+1. 记录每个任务的结论、耗时、阻塞点。
+2. 更新 `docs/architecture.md` 的决策记录。
+3. 决定是否进入 V1 实现。
+4. 如果继续，按 M1～M5 建立第一批 issue。

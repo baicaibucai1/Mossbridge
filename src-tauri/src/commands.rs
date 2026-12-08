@@ -1,0 +1,313 @@
+use crate::{AppState, mark_idle, try_mark_busy};
+use launcher_core::{GamePaths, LaunchConfig, detect_java, http, install_version, launch};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+const GAME_VERSION: &str = "1.21.1";
+const REQUIRED_JAVA_MAJOR: u32 = 21;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherStatus {
+    launcher_version: String,
+    data_root: String,
+    java_path: Option<String>,
+    java_version: Option<String>,
+    game_version: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedGame {
+    installed: bool,
+    version: String,
+    data_root: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchRequest {
+    username: String,
+    memory_mb: u32,
+    server: Option<String>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LaunchStarted {
+    pid: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct StagePayload {
+    stage: String,
+    message: String,
+    level: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ExitedPayload {
+    code: Option<i32>,
+    success: bool,
+}
+
+#[tauri::command]
+pub fn get_launcher_status(app: AppHandle, state: State<'_, AppState>) -> LauncherStatus {
+    let java = detect_java(&java_roots(&app, &state.data_root), REQUIRED_JAVA_MAJOR).ok();
+    log::info!(
+        "launcher status requested: java={}",
+        java.as_ref()
+            .map(|runtime| runtime.path.display().to_string())
+            .unwrap_or_else(|| "missing".to_string())
+    );
+
+    LauncherStatus {
+        launcher_version: env!("CARGO_PKG_VERSION").to_string(),
+        data_root: state.data_root.to_string_lossy().into_owned(),
+        java_path: java
+            .as_ref()
+            .map(|runtime| runtime.path.to_string_lossy().into_owned()),
+        java_version: java.map(|runtime| runtime.version),
+        game_version: GAME_VERSION.to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn prepare_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PreparedGame, String> {
+    let state = state.inner().clone();
+    if !try_mark_busy(&state) {
+        return Err("已有任务正在进行，请等待当前操作结束".to_string());
+    }
+    log::info!("preparing Minecraft {GAME_VERSION}");
+
+    let app_for_task = app.clone();
+    let data_root = state.data_root.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<PreparedGame> {
+        emit_stage(
+            &app_for_task,
+            "checking",
+            "正在检查 Minecraft 1.21.1 客户端",
+            "info",
+        );
+        let paths = GamePaths::new(data_root.clone());
+        let client = http::client()?;
+        emit_stage(
+            &app_for_task,
+            "downloading",
+            "正在校验版本、资源与运行库",
+            "info",
+        );
+        let installed = install_version(&client, &paths, GAME_VERSION)?;
+        emit_stage(
+            &app_for_task,
+            "preparing",
+            "客户端依赖已准备完成",
+            "success",
+        );
+        Ok(PreparedGame {
+            installed: true,
+            version: installed.id,
+            data_root: data_root.to_string_lossy().into_owned(),
+        })
+    })
+    .await
+    .map_err(|error| format!("后台准备任务失败: {error}"))?;
+
+    mark_idle(&state);
+    result.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn launch_game(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: LaunchRequest,
+) -> Result<LaunchStarted, String> {
+    let request = normalize_launch_request(request)?;
+    let state = state.inner().clone();
+    let java = detect_java(&java_roots(&app, &state.data_root), REQUIRED_JAVA_MAJOR)
+        .map_err(|error| format!("{error:#}"))?;
+    log::info!("launch requested with {}", java.path.display());
+
+    if !try_mark_busy(&state) {
+        return Err("已有任务正在进行，请等待当前操作结束".to_string());
+    }
+
+    let app_for_task = app.clone();
+    let state_for_task = state.clone();
+    let data_root = state.data_root.clone();
+    let java_path = java.path;
+    let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<u32> {
+        emit_stage(
+            &app_for_task,
+            "checking",
+            "正在检查客户端文件与 Java 运行时",
+            "info",
+        );
+        let paths = GamePaths::new(data_root.clone());
+        let client = http::client()?;
+        emit_stage(
+            &app_for_task,
+            "downloading",
+            "正在准备 Minecraft 1.21.1",
+            "info",
+        );
+        let installed = install_version(&client, &paths, GAME_VERSION)?;
+        emit_stage(&app_for_task, "preparing", "正在生成启动参数", "info");
+
+        let config = LaunchConfig {
+            java: java_path,
+            username: request.username,
+            uuid: None,
+            memory_mb: request.memory_mb,
+            width: request.width,
+            height: request.height,
+            game_dir: data_root,
+            server: request.server,
+        };
+        let mut child = launch(&installed, &paths, &config)?;
+        let pid = child.id();
+
+        emit_stage(
+            &app_for_task,
+            "running",
+            format!("Minecraft 已启动，进程 PID {pid}"),
+            "success",
+        );
+
+        std::thread::spawn(move || {
+            let result = child.wait();
+            mark_idle(&state_for_task);
+
+            let payload = match result {
+                Ok(status) => ExitedPayload {
+                    code: status.code(),
+                    success: status.success(),
+                },
+                Err(error) => {
+                    emit_stage(
+                        &app_for_task,
+                        "error",
+                        format!("无法等待 Minecraft 进程: {error}"),
+                        "error",
+                    );
+                    ExitedPayload {
+                        code: None,
+                        success: false,
+                    }
+                }
+            };
+
+            let _ = app_for_task.emit("launcher://exited", payload);
+        });
+
+        Ok(pid)
+    })
+    .await
+    .map_err(|error| format!("后台启动任务失败: {error}"))?;
+
+    match result {
+        Ok(pid) => Ok(LaunchStarted { pid }),
+        Err(error) => {
+            mark_idle(&state);
+            Err(format!("{error:#}"))
+        }
+    }
+}
+
+fn emit_stage(app: &AppHandle, stage: &str, message: impl Into<String>, level: &str) {
+    let _ = app.emit(
+        "launcher://stage",
+        StagePayload {
+            stage: stage.to_string(),
+            message: message.into(),
+            level: level.to_string(),
+        },
+    );
+}
+
+fn java_roots(app: &AppHandle, data_root: &std::path::Path) -> Vec<PathBuf> {
+    let mut roots = vec![
+        data_root.join("runtime"),
+        data_root.join("java"),
+        data_root.join(".runtime"),
+    ];
+
+    if let Ok(resources) = app.path().resource_dir() {
+        roots.push(resources.join("jre21"));
+        roots.push(resources.join("runtime"));
+    }
+
+    if cfg!(debug_assertions) {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        roots.push(workspace.join(".tools"));
+    }
+
+    roots
+}
+
+fn normalize_launch_request(mut request: LaunchRequest) -> Result<LaunchRequest, String> {
+    request.username = request.username.trim().to_string();
+    if request.username.is_empty() || request.username.chars().count() > 16 {
+        return Err("游戏用户名长度必须为 1 到 16 个字符".to_string());
+    }
+    if request
+        .username
+        .chars()
+        .any(|character| character.is_control())
+    {
+        return Err("游戏用户名包含不可用字符".to_string());
+    }
+
+    request.memory_mb = request.memory_mb.clamp(512, 16_384);
+    request.width = request.width.clamp(854, 7_680);
+    request.height = request.height.clamp(480, 4_320);
+    request.server = request
+        .server
+        .map(|server| server.trim().to_string())
+        .filter(|server| !server.is_empty());
+
+    Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaunchRequest, normalize_launch_request};
+
+    fn request(username: &str) -> LaunchRequest {
+        LaunchRequest {
+            username: username.to_string(),
+            memory_mb: 2048,
+            server: Some("  ".to_string()),
+            width: 1280,
+            height: 720,
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_overlong_usernames() {
+        assert!(normalize_launch_request(request("")).is_err());
+        assert!(normalize_launch_request(request("12345678901234567")).is_err());
+    }
+
+    #[test]
+    fn clamps_runtime_values_and_clears_blank_server() {
+        let mut value = request("Player");
+        value.memory_mb = 32;
+        value.width = 100;
+        value.height = 100;
+
+        let normalized = normalize_launch_request(value).unwrap();
+        assert_eq!(normalized.memory_mb, 512);
+        assert_eq!(normalized.width, 854);
+        assert_eq!(normalized.height, 480);
+        assert!(normalized.server.is_none());
+    }
+}
