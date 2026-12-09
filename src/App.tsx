@@ -6,9 +6,11 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   choosePackFile,
   getLauncherStatus,
+  getServerStatus,
   inspectPack,
   isTauriRuntime,
   launchGame,
@@ -18,10 +20,18 @@ import {
   type LoaderKind,
   type PackFormat,
   type PackInspection,
+  type ServerStatus,
   type StageKind,
   type StageLevel,
   type StagePayload,
 } from "./api";
+import {
+  BOOT_MIN_DURATION_MS,
+  DEFAULT_SERVER_ADDRESS,
+  SERVER_ADDRESS_DEBOUNCE_MS,
+  SERVER_REFRESH_INTERVAL_MS,
+  loadLoadingMessages,
+} from "./launcher-config";
 import brandIcon from "../docs/icon-concepts/mossbridge-icon-white.svg";
 
 const SETTINGS_KEY = "mossbridge-settings";
@@ -29,12 +39,20 @@ const LEGACY_SETTINGS_KEY = "mc-launcher-settings";
 const DEFAULT_SETTINGS = {
   username: "Player",
   memoryMb: 2048,
-  server: "",
+  server: DEFAULT_SERVER_ADDRESS,
 };
 
 type Settings = typeof DEFAULT_SETTINGS;
 type BusyState = "preparing" | "launching" | null;
 type GamePhase = "idle" | "checking" | "launching" | "running";
+type ServerStatusPhase = "idle" | "loading" | "online" | "offline" | "unsupported";
+
+interface ServerStatusState {
+  phase: ServerStatusPhase;
+  data: ServerStatus | null;
+  error: string | null;
+  checkedAt: number | null;
+}
 
 interface ActivityEntry {
   id: number;
@@ -75,7 +93,7 @@ function loadSettings(): Settings {
           ? Math.min(16384, Math.max(512, saved.memoryMb))
           : DEFAULT_SETTINGS.memoryMb,
       server:
-        typeof saved.server === "string"
+        typeof saved.server === "string" && saved.server.trim()
           ? saved.server
           : DEFAULT_SETTINGS.server,
     };
@@ -148,6 +166,22 @@ export default function App() {
   const [packInspection, setPackInspection] = useState<PackInspection | null>(
     null,
   );
+  const [bootReady, setBootReady] = useState(false);
+  const [statusSettled, setStatusSettled] = useState(false);
+  const [bootMessageIndex, setBootMessageIndex] = useState(0);
+  const [serverStatus, setServerStatus] = useState<ServerStatusState>({
+    phase: "idle",
+    data: null,
+    error: null,
+    checkedAt: null,
+  });
+  const bootStartedAt = useRef(performance.now());
+  const loadingMessages = useRef(loadLoadingMessages());
+  const serverRequestId = useRef(0);
+  const activeServerAddress =
+    settings.server.trim() || DEFAULT_SERVER_ADDRESS;
+  const [debouncedServerAddress, setDebouncedServerAddress] =
+    useState(activeServerAddress);
   const closePackInspection = useCallback(() => setPackInspection(null), []);
 
   const pushActivity = useCallback(
@@ -185,12 +219,122 @@ export default function App() {
         if (!cancelled) {
           setError(errorMessage(reason));
         }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setStatusSettled(true);
+        }
       });
 
     return () => {
       cancelled = true;
     };
   }, [pushActivity, tauriRuntime]);
+
+  useEffect(() => {
+    if (bootReady) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      setBootMessageIndex(
+        (current) => (current + 1) % loadingMessages.current.length,
+      );
+    }, 1_350);
+    return () => window.clearInterval(timer);
+  }, [bootReady]);
+
+  useEffect(() => {
+    if (!statusSettled) {
+      return;
+    }
+
+    let cancelled = false;
+    const completeBoot = async () => {
+      const elapsed = performance.now() - bootStartedAt.current;
+      const remaining = Math.max(0, BOOT_MIN_DURATION_MS - elapsed);
+      if (remaining > 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, remaining));
+      }
+      try {
+        await document.fonts?.ready;
+      } catch {}
+      if (!cancelled) {
+        setBootReady(true);
+      }
+    };
+    void completeBoot();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [statusSettled]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setBootReady(true), 5_000);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedServerAddress(activeServerAddress);
+    }, SERVER_ADDRESS_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [activeServerAddress]);
+
+  const refreshServerStatus = useCallback(async () => {
+    if (!tauriRuntime) {
+      setServerStatus({
+        phase: "unsupported",
+        data: null,
+        error: null,
+        checkedAt: null,
+      });
+      return;
+    }
+
+    const requestId = ++serverRequestId.current;
+    setServerStatus((current) => ({
+      ...current,
+      phase: "loading",
+      error: null,
+    }));
+
+    try {
+      const data = await getServerStatus(debouncedServerAddress);
+      if (requestId !== serverRequestId.current) {
+        return;
+      }
+      setServerStatus({
+        phase: "online",
+        data,
+        error: null,
+        checkedAt: Date.now(),
+      });
+    } catch (reason) {
+      if (requestId !== serverRequestId.current) {
+        return;
+      }
+      setServerStatus((current) => ({
+        phase: "offline",
+        data: current.data,
+        error: errorMessage(reason),
+        checkedAt: Date.now(),
+      }));
+    }
+  }, [debouncedServerAddress, tauriRuntime]);
+
+  useEffect(() => {
+    void refreshServerStatus();
+    if (!tauriRuntime) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      void refreshServerStatus();
+    }, SERVER_REFRESH_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [refreshServerStatus, tauriRuntime]);
 
   useEffect(() => {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -325,7 +469,7 @@ export default function App() {
       const result = await launchGame({
         username,
         memoryMb: Math.min(16384, Math.max(512, settings.memoryMb)),
-        server: settings.server.trim() || null,
+        server: activeServerAddress || null,
         width: 1280,
         height: 720,
       });
@@ -357,35 +501,25 @@ export default function App() {
     !settings.username.trim();
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-mark" aria-hidden="true">
-            <img src={brandIcon} alt="" />
+    <div
+      className={`app-shell${bootReady ? "" : " app-booting"}`}
+      aria-busy={!bootReady || busy !== null}
+    >
+      <header className="topbar" data-tauri-drag-region>
+        <div className="brand" data-tauri-drag-region>
+          <div className="brand-mark" aria-hidden="true" data-tauri-drag-region>
+            <img src={brandIcon} alt="" data-tauri-drag-region />
           </div>
-          <div>
-            <div className="brand-name">Mossbridge</div>
-            <div className="brand-caption">通向朋友的小世界</div>
+          <div data-tauri-drag-region>
+            <div className="brand-name" data-tauri-drag-region>
+              Mossbridge
+            </div>
+            <div className="brand-caption" data-tauri-drag-region>
+              通向朋友的小世界
+            </div>
           </div>
         </div>
-
-        <div className="runtime-status" aria-label="运行环境状态">
-          <StatusPill
-            tone={!status ? "neutral" : javaAvailable ? "success" : "warning"}
-            label={
-              !status
-                ? "正在检测"
-                : javaAvailable
-                  ? `Java ${status.javaVersion ?? "就绪"}`
-                  : "Java 未找到"
-            }
-          />
-          <StatusPill tone="neutral" label={`MC ${status?.gameVersion ?? "1.21.1"}`} />
-          <StatusPill
-            tone={tauriRuntime ? "success" : "warning"}
-            label={tauriRuntime ? "桌面模式" : "浏览器预览"}
-          />
-        </div>
+        <WindowControls enabled={tauriRuntime} />
       </header>
 
       <main className="dashboard" aria-busy={busy !== null}>
@@ -397,24 +531,125 @@ export default function App() {
             </div>
             <h1>好友服务器</h1>
             <p className="hero-description">
-              检查环境，选好内存，一键进入我们的小世界。
+              检查环境，选好内存，启动后直接进入我们的小世界。
             </p>
           </div>
 
-          <div className="version-row" aria-label="客户端信息">
-            <InfoChip label="Minecraft" value={status?.gameVersion ?? "1.21.1"} />
-            <InfoChip label="加载器" value="Vanilla" />
-            <InfoChip
-              label="状态"
-              value={
-                isRunning
-                  ? "游戏运行中"
-                  : ready
-                    ? "客户端已就绪"
-                    : "等待启动"
-              }
-              accent={isRunning || ready}
-            />
+          <div className="hero-center">
+            <div className="version-row" aria-label="服务器运行环境">
+              <InfoChip
+                label="Minecraft"
+                value={status?.gameVersion ?? "1.21.1"}
+              />
+              <InfoChip
+                label="Java"
+                value={status?.javaVersion ?? "正在检测"}
+              />
+              <InfoChip label="加载器" value="Vanilla" />
+              <InfoChip
+                label="状态"
+                value={
+                  isRunning
+                    ? "游戏运行中"
+                    : ready
+                      ? "客户端已就绪"
+                      : "等待启动"
+                }
+                accent={isRunning || ready}
+              />
+            </div>
+
+          <div className="hero-server" aria-label="服务器状态">
+            <div className="hero-server-top">
+              <div className="hero-server-identity">
+                {serverStatus.data?.favicon ? (
+                  <img
+                    className="server-favicon"
+                    src={serverStatus.data.favicon}
+                    alt=""
+                  />
+                ) : (
+                  <span className="server-favicon server-favicon-fallback">
+                    <GlobeIcon />
+                  </span>
+                )}
+                <label className="hero-server-address">
+                  <span>服务器地址</span>
+                  <input
+                    type="text"
+                    value={settings.server}
+                    placeholder={DEFAULT_SERVER_ADDRESS}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(event) =>
+                      setSettings((current) => ({
+                        ...current,
+                        server: event.target.value,
+                      }))
+                    }
+                  />
+                </label>
+              </div>
+
+              <div className="hero-server-live">
+                <span
+                  className={`server-state-dot server-state-${serverStatus.phase}`}
+                />
+                <span className="hero-server-state">
+                  {serverStatus.phase === "online"
+                    ? "在线"
+                    : serverStatus.phase === "loading"
+                      ? "刷新中"
+                      : serverStatus.phase === "offline"
+                        ? "离线"
+                        : serverStatus.phase === "unsupported"
+                          ? "预览"
+                          : "等待中"}
+                </span>
+                <span className="hero-server-count">
+                  <strong>{serverStatus.data?.onlinePlayers ?? "—"}</strong>
+                  <span>/ {serverStatus.data?.maxPlayers ?? "—"}</span>
+                </span>
+              </div>
+            </div>
+
+            <div className="hero-server-bottom">
+              <p
+                className={
+                  serverStatus.error && serverStatus.phase === "offline"
+                    ? "hero-server-motd hero-server-error"
+                    : "hero-server-motd"
+                }
+                title={serverStatus.error ?? serverStatus.data?.motd}
+              >
+                {serverStatus.error && serverStatus.phase === "offline"
+                  ? serverStatus.error
+                  : serverStatus.data?.motd ||
+                    (serverStatus.phase === "online"
+                      ? "服务器没有设置简介"
+                      : "正在获取服务器简介")}
+              </p>
+              <span className="hero-server-meta">
+                {serverStatus.data?.versionName ?? "未知版本"} ·{" "}
+                {serverStatus.data
+                  ? `${serverStatus.data.latencyMs} ms`
+                  : "— ms"}
+              </span>
+              <button
+                className={`icon-button server-refresh ${
+                  serverStatus.phase === "loading" ? "is-spinning" : ""
+                }`}
+                type="button"
+                aria-label="刷新服务器状态"
+                title="刷新服务器状态"
+                disabled={
+                  !tauriRuntime || serverStatus.phase === "loading"
+                }
+                onClick={() => void refreshServerStatus()}
+              >
+                <RefreshIcon />
+              </button>
+            </div>
           </div>
 
           <form className="launch-form" onSubmit={handleLaunch}>
@@ -437,7 +672,7 @@ export default function App() {
                 ) : (
                   <>
                     <PlayIcon />
-                    启动游戏
+                    进入服务器
                   </>
                 )}
               </button>
@@ -507,6 +742,7 @@ export default function App() {
               </div>
             )}
           </form>
+          </div>
 
           <div className="quick-facts">
             <Fact
@@ -530,18 +766,17 @@ export default function App() {
         </section>
 
         <aside className="side-column">
-          <section className="panel settings-panel">
-            <SectionHeading
-              title="启动设置"
-              caption="修改后自动保存"
-              icon={<SlidersIcon />}
-            />
-
-            <div className="settings-grid">
-              <label className="field">
-                <span>游戏用户名</span>
+          <section className="panel account-panel">
+            <div className="account-head">
+              <div className="account-avatar" aria-hidden="true">
+                {settings.username.trim().slice(0, 1).toUpperCase() || "M"}
+              </div>
+              <div className="account-copy">
+                <span className="account-kicker">离线账户</span>
                 <input
+                  className="account-name-input"
                   type="text"
+                  aria-label="游戏用户名"
                   value={settings.username}
                   maxLength={16}
                   autoComplete="off"
@@ -553,29 +788,14 @@ export default function App() {
                     }))
                   }
                 />
-              </label>
-
-              <label className="field server-field">
-                <span>自动进服地址</span>
-                <input
-                  type="text"
-                  value={settings.server}
-                  placeholder="play.example.com:25565"
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(event) =>
-                    setSettings((current) => ({
-                      ...current,
-                      server: event.target.value,
-                    }))
-                  }
-                />
-              </label>
+                <span className="account-note">本地用户名 · 无需登录</span>
+              </div>
+              <span className="account-badge">LOCAL</span>
             </div>
 
-            <div className="memory-field">
-              <div className="memory-heading">
-                <label htmlFor="memory-allocation">内存分配</label>
+            <div className="account-memory">
+              <div className="account-memory-head">
+                <label htmlFor="memory-allocation">运行内存</label>
                 <output htmlFor="memory-allocation">
                   {settings.memoryMb} MB
                 </output>
@@ -595,11 +815,6 @@ export default function App() {
                   }))
                 }
               />
-              <div className="range-labels">
-                <span>512 MB</span>
-                <span>推荐 2048 MB</span>
-                <span>8192 MB</span>
-              </div>
             </div>
           </section>
 
@@ -652,6 +867,104 @@ export default function App() {
         </span>
         <span>Minecraft 是 Mojang Studios 的商标，本项目与其无隶属关系。</span>
       </footer>
+
+      {!bootReady && (
+        <BootScreen
+          message={
+            statusSettled
+              ? "正在打开通往小世界的门"
+              : loadingMessages.current[bootMessageIndex]
+          }
+        />
+      )}
+    </div>
+  );
+}
+
+function BootScreen({ message }: { message: string }) {
+  return (
+    <section
+      className="boot-screen"
+      role="status"
+      aria-live="polite"
+      aria-label="Mossbridge 正在启动"
+    >
+      <div className="boot-emblem" aria-hidden="true">
+        <span className="boot-orbit" />
+        <img src={brandIcon} alt="" />
+      </div>
+      <span className="boot-kicker">MOSSBRIDGE</span>
+      <h2>正在整理通往小世界的桥</h2>
+      <p className="boot-message" key={message}>
+        {message}
+      </p>
+      <div className="boot-progress" aria-hidden="true">
+        <span />
+      </div>
+    </section>
+  );
+}
+
+type WindowAction = "minimize" | "maximize" | "close";
+
+function WindowControls({ enabled }: { enabled: boolean }) {
+  const handleWindowAction = async (action: WindowAction) => {
+    if (!enabled) {
+      return;
+    }
+
+    const appWindow = getCurrentWindow();
+    try {
+      if (action === "minimize") {
+        await appWindow.minimize();
+      } else if (action === "maximize") {
+        await appWindow.toggleMaximize();
+      } else {
+        await appWindow.close();
+      }
+    } catch (reason) {
+      console.error("窗口操作失败", reason);
+    }
+  };
+
+  return (
+    <div className="window-controls" aria-label="窗口控制">
+      <button
+        className="window-control"
+        type="button"
+        aria-label="最小化"
+        title="最小化"
+        disabled={!enabled}
+        onClick={() => void handleWindowAction("minimize")}
+      >
+        <svg viewBox="0 0 12 12" aria-hidden="true">
+          <path d="M2 6h8" />
+        </svg>
+      </button>
+      <button
+        className="window-control"
+        type="button"
+        aria-label="最大化或还原"
+        title="最大化或还原"
+        disabled={!enabled}
+        onClick={() => void handleWindowAction("maximize")}
+      >
+        <svg viewBox="0 0 12 12" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="7" height="7" rx=".5" />
+        </svg>
+      </button>
+      <button
+        className="window-control window-control-close"
+        type="button"
+        aria-label="关闭"
+        title="关闭"
+        disabled={!enabled}
+        onClick={() => void handleWindowAction("close")}
+      >
+        <svg viewBox="0 0 12 12" aria-hidden="true">
+          <path d="m2.2 2.2 7.6 7.6M9.8 2.2 2.2 9.8" />
+        </svg>
+      </button>
     </div>
   );
 }
@@ -846,21 +1159,6 @@ function formatBytes(bytes: number): string {
   return `${value.toFixed(digits)} ${units[unitIndex]}`;
 }
 
-function StatusPill({
-  tone,
-  label,
-}: {
-  tone: "success" | "warning" | "neutral";
-  label: string;
-}) {
-  return (
-    <span className={`status-pill status-${tone}`}>
-      <span className="status-dot" />
-      {label}
-    </span>
-  );
-}
-
 function InfoChip({
   label,
   value,
@@ -988,18 +1286,27 @@ function TerminalIcon() {
   );
 }
 
-function SlidersIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M4 7h9M16 7h4M4 17h4M11 17h9M13 4v6M8 14v6" />
-    </svg>
-  );
-}
-
 function ActivityIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path d="M3 12h4l2.5-6 4 12 2-6H21" />
+    </svg>
+  );
+}
+
+function RefreshIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" />
+    </svg>
+  );
+}
+
+function GlobeIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M3.8 9h16.4M3.8 15h16.4M12 3.5c2.2 2.3 3.3 5.1 3.3 8.5S14.2 18.2 12 20.5M12 3.5C9.8 5.8 8.7 8.6 8.7 12s1.1 6.2 3.3 8.5" />
     </svg>
   );
 }

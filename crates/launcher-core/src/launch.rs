@@ -26,10 +26,14 @@ pub fn launch(
     paths: &GamePaths,
     config: &LaunchConfig,
 ) -> Result<Child> {
-    let config = LaunchConfig {
+    let mut config = LaunchConfig {
         game_dir: absolute_game_dir(&config.game_dir)?,
         ..config.clone()
     };
+    config.server = config
+        .server
+        .map(|server| server.trim().to_string())
+        .filter(|server| !server.is_empty());
     let config = &config;
 
     fs::create_dir_all(&config.game_dir)
@@ -49,22 +53,10 @@ pub fn launch(
         .collect::<Vec<_>>()
         .join(GamePaths::classpath_separator());
 
-    let mut features = HashMap::new();
-    features.insert(
-        "has_custom_resolution".to_string(),
+    let features = build_feature_flags(
         config.width > 0 && config.height > 0,
+        config.server.as_deref(),
     );
-    features.insert(
-        "has_quick_plays_support".to_string(),
-        config.server.is_some(),
-    );
-    features.insert(
-        "is_quick_play_multiplayer".to_string(),
-        config.server.is_some(),
-    );
-    features.insert("is_demo_user".to_string(), false);
-    features.insert("is_quick_play_singleplayer".to_string(), false);
-    features.insert("is_quick_play_realms".to_string(), false);
 
     let quick_play_path = config.game_dir.join("quickPlay.log");
     let substitutions =
@@ -121,6 +113,24 @@ pub fn launch(
     let main_class = required_str(&version.version_json, "mainClass")?;
 
     spawn_java(&config.java, &jvm_args, main_class, &game_args, config)
+}
+
+fn build_feature_flags(has_custom_resolution: bool, server: Option<&str>) -> HashMap<String, bool> {
+    let quick_play_multiplayer = server.is_some_and(|value| !value.trim().is_empty());
+    let mut features = HashMap::new();
+    features.insert("has_custom_resolution".to_string(), has_custom_resolution);
+    features.insert(
+        "has_quick_plays_support".to_string(),
+        quick_play_multiplayer,
+    );
+    features.insert(
+        "is_quick_play_multiplayer".to_string(),
+        quick_play_multiplayer,
+    );
+    features.insert("is_demo_user".to_string(), false);
+    features.insert("is_quick_play_singleplayer".to_string(), false);
+    features.insert("is_quick_play_realms".to_string(), false);
+    features
 }
 
 fn launch_substitutions(
@@ -252,7 +262,10 @@ fn absolute_game_dir(path: &std::path::Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{absolute_game_dir, offline_uuid};
+    use super::{absolute_game_dir, build_feature_flags, offline_uuid};
+    use crate::arguments::{OsContext, collect_arguments};
+    use serde_json::json;
+    use std::collections::HashMap;
     use std::path::Path;
 
     #[test]
@@ -272,5 +285,40 @@ mod tests {
         let resolved = absolute_game_dir(Path::new("relative-game-dir")).unwrap();
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with("relative-game-dir"));
+    }
+
+    #[test]
+    fn server_enables_minecraft_quick_play_multiplayer_arguments() {
+        let features = build_feature_flags(true, Some("mcp16.rhymc.com:1083"));
+        let game_arguments = json!([
+            {
+                "rules": [{ "action": "allow", "features": { "has_quick_plays_support": true } }],
+                "value": ["--quickPlayPath", "${quickPlayPath}"]
+            },
+            {
+                "rules": [{ "action": "allow", "features": { "is_quick_play_multiplayer": true } }],
+                "value": ["--quickPlayMultiplayer", "${quickPlayMultiplayer}"]
+            }
+        ]);
+        let substitutions = HashMap::from([
+            ("quickPlayPath".to_string(), "quickPlay.log".to_string()),
+            (
+                "quickPlayMultiplayer".to_string(),
+                "mcp16.rhymc.com:1083".to_string(),
+            ),
+        ]);
+
+        let arguments = collect_arguments(
+            &game_arguments,
+            &features,
+            &OsContext::default(),
+            &substitutions,
+        );
+
+        assert!(
+            arguments.windows(2).any(
+                |pair| pair[0] == "--quickPlayMultiplayer" && pair[1] == "mcp16.rhymc.com:1083"
+            )
+        );
     }
 }

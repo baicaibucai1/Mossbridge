@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use launcher_core::{
-    GamePaths, LaunchConfig, detect_java, http, inspect_java, inspect_pack, install_version, launch,
+    GamePaths, LaunchConfig, detect_java, http, inspect_java, inspect_pack, install_version,
+    launch, ping_server,
 };
 use std::collections::HashMap;
 use std::env;
@@ -31,6 +32,7 @@ fn run() -> Result<()> {
         "install" => install(&args),
         "launch" => launch_command(&args),
         "pack" => pack_command(&args),
+        "server" => server_command(&args),
         "run" => run_command(&args),
         "help" | "--help" | "-h" => {
             print_help();
@@ -67,6 +69,36 @@ fn pack_inspect(args: &[String]) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&descriptor).context("serialize pack descriptor")?
+    );
+    Ok(())
+}
+
+fn server_command(args: &[String]) -> Result<()> {
+    let Some(subcommand) = args.first() else {
+        bail!("missing server subcommand (use `server status <host:port>`)");
+    };
+
+    match subcommand.as_str() {
+        "status" => server_status(&args[1..]),
+        other => bail!("unknown server subcommand: {other}"),
+    }
+}
+
+fn server_status(args: &[String]) -> Result<()> {
+    let address = match args {
+        [address] if !address.starts_with("--") => address.clone(),
+        _ => {
+            let flags = parse_flags(args)?;
+            flags
+                .get("address")
+                .context("missing --address value for server status")?
+                .clone()
+        }
+    };
+    let status = ping_server(&address)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&status).context("serialize server status")?
     );
     Ok(())
 }
@@ -207,6 +239,7 @@ Commands:
            [--username <name>] [--memory <mb>] [--width <px>] [--height <px>]
            [--server <host:port>] [--game-dir <dir>]
   pack inspect <file.mrpack|zip>
+  server status <host:port>
   run      same as launch
 
 Defaults:

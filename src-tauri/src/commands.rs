@@ -1,7 +1,7 @@
 use crate::{AppState, mark_idle, try_mark_busy};
 use launcher_core::{
     GamePaths, LaunchConfig, LoaderRef, PackFormat, detect_java, http, inspect_pack,
-    install_version, launch,
+    install_version, launch, ping_server,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -149,6 +149,18 @@ pub async fn inspect_pack_file(path: String) -> Result<PackInspection, String> {
         missing: descriptor.missing,
         warnings: descriptor.warnings,
     })
+}
+
+#[tauri::command]
+pub async fn get_server_status(address: String) -> Result<launcher_core::ServerStatus, String> {
+    if address.trim().is_empty() {
+        return Err("服务器地址为空".to_string());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || ping_server(&address))
+        .await
+        .map_err(|error| format!("服务器状态任务失败: {error}"))?
+        .map_err(|error| format!("服务器状态查询失败: {error:#}"))
 }
 
 #[tauri::command]

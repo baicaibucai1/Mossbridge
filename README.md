@@ -11,9 +11,9 @@
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：安装版首页、Java 21 检测、客户端检查/安装、Modrinth `.mrpack` 识别、启动状态与日志事件、离线用户名启动
+- 当前能力：一体式无边框窗口、服务器状态、Java 21 检测、客户端检查/安装、Modrinth `.mrpack` 识别、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
 - 安装包：`target/release/bundle/nsis/Mossbridge_0.1.0_x64-setup.exe`
-- 最后更新：2026-12-08
+- 最后更新：2026-12-09
 
 ## 产品原则
 
@@ -23,6 +23,7 @@
 
 - [Mossbridge 架构与 V1 范围](docs/architecture.md)
 - [Spike 计划](docs/spike-plan.md)
+- [测试服务器访问与运维](docs/test-server.md)
 - [白底图标](docs/icon-concepts/mossbridge-icon-white.svg)
 - [黑底图标](docs/icon-concepts/mossbridge-icon-black.svg)
 
@@ -62,11 +63,13 @@ CLI 仍可用于独立验证 Core：
 ```powershell
 cargo build --workspace --offline
 target\debug\launcher-cli.exe doctor
-target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048
+target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048 --server mcp16.rhymc.com:1083
 target\debug\launcher-cli.exe pack inspect <file.mrpack>
 ```
 
 首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。当前使用离线用户名，不代表微软登录已经完成。
+
+启动 1.21.1 时使用 Minecraft 的 `--quickPlayMultiplayer` 参数直接连接服务器，不进入单人游戏主界面。
 
 整合包识别目前支持 Modrinth `.mrpack`，会读取 `modrinth.index.json`，解析 Minecraft/加载器版本、文件哈希、下载源、`env` 标记与 `overrides`，并拒绝路径穿越、重复路径、符号链接和 Windows 保留设备名。识别阶段不会解压或执行包内文件。
 

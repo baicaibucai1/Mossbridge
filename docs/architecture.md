@@ -708,7 +708,6 @@ V1 完成时，以下场景必须走通：
 7. 是否需要便携模式作为默认。
 8. 最低 Windows 版本是否只支持 Windows 10/11。
 9. CurseForge 下载是否申请自有 API key。
-10. 自动进服使用 `--server/--port`、`--quickPlayMultiplayer` 还是写 `servers.dat`。
 
 ## 18. 决策记录
 
@@ -720,6 +719,8 @@ V1 完成时，以下场景必须走通：
 | 2026-12-08 | 包体识别支持标准包 + 完全 zip | 统一映射到 PackDescriptor |
 | 2026-12-08 | 首个包体识别器支持 Modrinth `.mrpack` | 只读中央目录与清单，不执行安装；已接入 UI 与 CLI |
 | 2026-12-08 | 加载器差异收敛到 LoaderProvider | 启动引擎只认 LaunchPlan |
+| 2026-12-09 | 启动后直接进入服务器 | Minecraft 1.21.1 使用 `--quickPlayMultiplayer`，不进入主界面 |
+| 2026-12-09 | Windows 使用一体式无边框窗口 | 品牌栏承担拖动区域，并提供最小化、最大化与关闭控制 |
 
 ## 19. 后续扩展（非 V1）
 

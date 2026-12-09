@@ -19,6 +19,8 @@
         "minWidth": 900,
         "minHeight": 640,
         "center": true,
+        "decorations": false,
+        "shadow": true,
         "resizable": true,
         "fullscreen": false,
         "theme": "Light"

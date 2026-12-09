@@ -34,6 +34,19 @@ export interface LaunchStarted {
   pid: number;
 }
 
+export interface ServerStatus {
+  host: string;
+  port: number;
+  motd: string;
+  onlinePlayers: number;
+  maxPlayers: number;
+  playerNames: string[];
+  versionName: string | null;
+  protocol: number | null;
+  latencyMs: number;
+  favicon: string | null;
+}
+
 export type PackFormat = "modrinth";
 export type LoaderKind =
   | "vanilla"
@@ -147,6 +160,16 @@ export async function inspectPack(path: string): Promise<PackInspection> {
   }
 
   return invoke<PackInspection>("inspect_pack_file", { path });
+}
+
+export async function getServerStatus(
+  address: string,
+): Promise<ServerStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("服务器状态需要在桌面应用中使用");
+  }
+
+  return invoke<ServerStatus>("get_server_status", { address });
 }
 
 export async function launchGame(
