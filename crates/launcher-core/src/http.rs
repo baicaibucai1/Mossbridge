@@ -6,6 +6,8 @@ use sha2::{Sha256, Sha512};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -35,14 +37,115 @@ fn build_client(timeout: Duration, redirects: Option<Policy>) -> Result<Client> 
         builder = builder.redirect(policy);
     }
 
-    if let Ok(proxy) =
-        std::env::var("MOSSBRIDGE_PROXY").or_else(|_| std::env::var("MC_LAUNCHER_PROXY"))
-    {
+    if let Some(proxy) = configured_proxy() {
         builder = builder
             .proxy(reqwest::Proxy::all(&proxy).with_context(|| format!("invalid proxy {proxy}"))?);
     }
 
     builder.build().context("create HTTP client")
+}
+
+pub fn configured_proxy() -> Option<String> {
+    for name in [
+        "MOSSBRIDGE_PROXY",
+        "MC_LAUNCHER_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        windows_system_proxy()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn configured_proxy_display() -> Option<String> {
+    let proxy = configured_proxy()?;
+    proxy_display(&proxy)
+}
+
+fn proxy_display(proxy: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(proxy).ok()?;
+    let host = parsed.host_str()?;
+    match parsed.port_or_known_default() {
+        Some(port) => Some(format!("{}://{host}:{port}", parsed.scheme())),
+        None => Some(format!("{}://{host}", parsed.scheme())),
+    }
+}
+
+#[cfg(windows)]
+fn windows_system_proxy() -> Option<String> {
+    let enabled = query_registry_value(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        "ProxyEnable",
+    )?;
+    if !proxy_enabled(&enabled) {
+        return None;
+    }
+    let server = query_registry_value(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        "ProxyServer",
+    )?;
+    let server = server.trim();
+    if server.is_empty() {
+        return None;
+    }
+    let candidate = server
+        .split(';')
+        .find_map(|entry| {
+            entry
+                .strip_prefix("https=")
+                .or_else(|| entry.strip_prefix("http="))
+        })
+        .unwrap_or(server)
+        .trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    if candidate.contains("://") {
+        Some(candidate.to_string())
+    } else {
+        Some(format!("http://{candidate}"))
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn proxy_enabled(value: &str) -> bool {
+    matches!(value.trim(), "1" | "0x1" | "0X1")
+}
+
+#[cfg(windows)]
+fn query_registry_value(key: &str, name: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+
+    let output = Command::new("reg")
+        .args(["query", key, "/v", name])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .find(|line| line.contains(name))
+        .and_then(|line| line.split_whitespace().last())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 pub fn get_json<T: serde::de::DeserializeOwned>(client: &Client, url: &str) -> Result<T> {
@@ -312,4 +415,23 @@ fn temporary_path(destination: &Path) -> PathBuf {
         .and_then(|value| value.to_str())
         .unwrap_or("tmp");
     destination.with_extension(format!("part-{}-{}", std::process::id(), extension))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_display_omits_userinfo() {
+        assert_eq!(
+            proxy_display("http://launcher@127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+    }
+
+    #[test]
+    fn recognizes_registry_dword_proxy_flag() {
+        assert!(proxy_enabled("0x1"));
+        assert!(!proxy_enabled("0x0"));
+    }
 }

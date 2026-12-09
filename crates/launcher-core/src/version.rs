@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -50,6 +50,7 @@ pub fn install_version(
     version_id: &str,
 ) -> Result<InstalledVersion> {
     paths.ensure()?;
+    validate_version_id(version_id)?;
 
     println!("Fetching Mojang version manifest...");
     let manifest: VersionManifest =
@@ -75,6 +76,43 @@ pub fn install_version(
     )
     .context("parse version JSON")?;
 
+    prepare_version_json(
+        client,
+        paths,
+        version_id,
+        version_id,
+        version_json,
+        paths.version_jar(version_id),
+    )
+}
+
+pub fn prepare_local_version(
+    client: &Client,
+    paths: &GamePaths,
+    version_id: &str,
+) -> Result<InstalledVersion> {
+    paths.ensure()?;
+    validate_version_id(version_id)?;
+    let (version_json, base_version) = load_merged_version(paths, version_id)?;
+    prepare_version_json(
+        client,
+        paths,
+        version_id,
+        &base_version,
+        version_json,
+        paths.version_jar(version_id),
+    )
+}
+
+fn prepare_version_json(
+    client: &Client,
+    paths: &GamePaths,
+    version_id: &str,
+    client_jar_version: &str,
+    version_json: Value,
+    client_jar: PathBuf,
+) -> Result<InstalledVersion> {
+    validate_version_id(client_jar_version)?;
     let required_java_major = version_json
         .get("javaVersion")
         .and_then(|value| value.get("majorVersion"))
@@ -88,7 +126,34 @@ pub fn install_version(
     let client_url = required_str(client_download, "url")?;
     let client_sha1 = client_download.get("sha1").and_then(Value::as_str);
     let client_size = client_download.get("size").and_then(Value::as_u64);
-    let client_jar = paths.version_jar(version_id);
+    let base_client_jar = paths.version_jar(client_jar_version);
+    if base_client_jar != client_jar {
+        if !base_client_jar.is_file() {
+            println!("Downloading base client jar...");
+            http::download_if_needed(
+                client,
+                client_url,
+                &base_client_jar,
+                client_sha1,
+                client_size,
+            )?;
+        }
+        if !client_jar.is_file() {
+            if let Some(parent) = client_jar.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("创建版本目录 {} 失败", parent.display()))?;
+            }
+            if fs::hard_link(&base_client_jar, &client_jar).is_err() {
+                fs::copy(&base_client_jar, &client_jar).with_context(|| {
+                    format!(
+                        "复制客户端 jar {} 到 {} 失败",
+                        base_client_jar.display(),
+                        client_jar.display()
+                    )
+                })?;
+            }
+        }
+    }
     println!("Downloading client jar...");
     http::download_if_needed(client, client_url, &client_jar, client_sha1, client_size)?;
 
@@ -186,6 +251,147 @@ pub fn install_version(
         logging_config,
         required_java_major,
     })
+}
+
+fn load_merged_version(paths: &GamePaths, version_id: &str) -> Result<(Value, String)> {
+    let mut visiting = HashSet::new();
+    load_merged_version_inner(paths, version_id, &mut visiting, 0)
+}
+
+fn load_merged_version_inner(
+    paths: &GamePaths,
+    version_id: &str,
+    visiting: &mut HashSet<String>,
+    depth: usize,
+) -> Result<(Value, String)> {
+    if depth > 8 {
+        bail!("版本继承链超过 8 层：{version_id}");
+    }
+    validate_version_id(version_id)?;
+    if !visiting.insert(version_id.to_string()) {
+        bail!("版本继承链出现循环：{version_id}");
+    }
+
+    let path = paths.version_json(version_id);
+    let version_json: Value = serde_json::from_reader(
+        File::open(&path).with_context(|| format!("打开版本元数据 {} 失败", path.display()))?,
+    )
+    .with_context(|| format!("解析版本元数据 {} 失败", path.display()))?;
+
+    let result = if let Some(parent_id) = version_json
+        .get("inheritsFrom")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let (parent_json, base_version) =
+            load_merged_version_inner(paths, parent_id, visiting, depth + 1)?;
+        (merge_version_json(parent_json, version_json), base_version)
+    } else {
+        (version_json, version_id.to_string())
+    };
+
+    visiting.remove(version_id);
+    Ok(result)
+}
+
+fn merge_version_json(parent: Value, child: Value) -> Value {
+    let Some(mut merged) = parent.as_object().cloned() else {
+        return child;
+    };
+    let Some(child) = child.as_object() else {
+        return Value::Object(merged);
+    };
+
+    for (key, value) in child {
+        match key.as_str() {
+            "inheritsFrom" => {}
+            "libraries" => {
+                merged.insert(
+                    key.clone(),
+                    merge_libraries(merged.get(key).and_then(Value::as_array), value.as_array()),
+                );
+            }
+            "arguments" => {
+                merged.insert(
+                    key.clone(),
+                    merge_arguments(merged.get(key), value.as_object()),
+                );
+            }
+            _ => {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(merged)
+}
+
+fn merge_libraries(parent: Option<&Vec<Value>>, child: Option<&Vec<Value>>) -> Value {
+    let mut libraries = parent.cloned().unwrap_or_default();
+    let mut positions = HashMap::new();
+    for (index, library) in libraries.iter().enumerate() {
+        if let Some(name) = library.get("name").and_then(Value::as_str) {
+            positions.insert(name.to_string(), index);
+        }
+    }
+
+    for library in child.into_iter().flatten() {
+        if let Some(name) = library.get("name").and_then(Value::as_str)
+            && let Some(index) = positions.get(name).copied()
+        {
+            libraries[index] = library.clone();
+            continue;
+        }
+        if let Some(name) = library.get("name").and_then(Value::as_str) {
+            positions.insert(name.to_string(), libraries.len());
+        }
+        libraries.push(library.clone());
+    }
+    Value::Array(libraries)
+}
+
+fn merge_arguments(
+    parent: Option<&Value>,
+    child: Option<&serde_json::Map<String, Value>>,
+) -> Value {
+    let mut merged = parent
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let Some(child) = child else {
+        return Value::Object(merged);
+    };
+
+    for (key, value) in child {
+        if matches!(key.as_str(), "game" | "jvm") {
+            let mut arguments = merged
+                .get(key)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(extra) = value.as_array() {
+                arguments.extend(extra.iter().cloned());
+            }
+            merged.insert(key.clone(), Value::Array(arguments));
+        } else {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+fn validate_version_id(version_id: &str) -> Result<()> {
+    if version_id.is_empty()
+        || version_id.len() > 128
+        || version_id == "."
+        || version_id == ".."
+        || !version_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+    {
+        bail!("非法版本目录名：{version_id}");
+    }
+    Ok(())
 }
 
 fn download_artifact(client: &Client, paths: &GamePaths, artifact: &Value) -> Result<PathBuf> {
@@ -335,4 +541,66 @@ fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .with_context(|| format!("missing string field {key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{merge_version_json, validate_version_id};
+    use serde_json::json;
+
+    #[test]
+    fn merges_loader_version_with_its_parent() {
+        let parent = json!({
+            "id": "1.21.1",
+            "mainClass": "net.minecraft.client.main.Main",
+            "downloads": { "client": { "url": "https://example.invalid/client.jar" } },
+            "arguments": {
+                "jvm": ["-cp", "${classpath}"],
+                "game": ["--username", "${auth_player_name}"]
+            },
+            "libraries": [
+                { "name": "example:parent:1" },
+                { "name": "example:shared:1", "marker": "parent" }
+            ]
+        });
+        let child = json!({
+            "id": "neoforge-21.1.268",
+            "inheritsFrom": "1.21.1",
+            "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+            "arguments": {
+                "jvm": ["-DlibraryDirectory=${library_directory}"],
+                "game": ["--launchTarget", "forgeclient"]
+            },
+            "libraries": [
+                { "name": "example:shared:1", "marker": "child" },
+                { "name": "example:loader:2" }
+            ]
+        });
+
+        let merged = merge_version_json(parent, child);
+        assert_eq!(merged["id"], "neoforge-21.1.268");
+        assert_eq!(
+            merged["mainClass"],
+            "cpw.mods.bootstraplauncher.BootstrapLauncher"
+        );
+        assert!(merged.get("inheritsFrom").is_none());
+        assert_eq!(
+            merged["downloads"]["client"]["url"],
+            "https://example.invalid/client.jar"
+        );
+        let libraries = merged["libraries"].as_array().unwrap();
+        assert_eq!(libraries.len(), 3);
+        assert_eq!(libraries[1]["marker"], "child");
+        assert_eq!(libraries[2]["name"], "example:loader:2");
+        assert_eq!(merged["arguments"]["jvm"].as_array().unwrap().len(), 3);
+        assert_eq!(merged["arguments"]["game"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn rejects_version_directory_traversal() {
+        assert!(validate_version_id("neoforge-21.1.268").is_ok());
+        assert!(validate_version_id("../outside").is_err());
+        assert!(validate_version_id("a/b").is_err());
+        assert!(validate_version_id("").is_err());
+    }
 }

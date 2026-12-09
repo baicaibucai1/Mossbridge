@@ -33,6 +33,14 @@
   - 识别阶段不解压、不执行包内文件；安装阶段仅支持 Modrinth，其他格式在 UI 中禁用安装
   - CLI：`target\debug\launcher-cli.exe pack inspect <file.mrpack|zip>`
   - 尚未实现 CurseForge / 完整 ZIP 的导入流水线和加载器运行时安装
+- S5 Forge/NeoForge：已完成 NeoForge 客户端链路（2026-12-09）
+  - 使用官方 NeoForge installer 的 headless `--installClient` 流程，不复制或自行重写 processors
+  - 下载 `neoforge-{version}-installer.jar`，同时下载并校验 `.sha256`；installer 缓存在 `<root>/downloads/loaders/neoforge/<version>/`
+  - 自动生成最小 `launcher_profiles.json`，installer 日志写入 `<root>/logs/loaders/neoforge-<version>-install.log`
+  - `prepare_local_version` 支持 `inheritsFrom` 合并、父/子 libraries 覆盖和 `arguments.jvm/game` 追加；生成加载器同名版本 jar，满足 NeoForge `-DignoreList` 约束
+  - 真实启动验证成功：NeoForge `21.1.268` 加载、Minecraft `1.21.1` 进入资源初始化、进程正常退出；classpath 107 项
+  - 启动参数已确认包含 `--quickPlayMultiplayer`，连接地址来自当前实例
+  - 已知边界：失败时不自动回滚 installer 已写入的文件；当前只实现 NeoForge，Forge/Fabric/Quilt 会明确拒绝；代理认证参数尚未传递给 Java installer
 - S6 Tauri 薄壳：进行中（2026-12-08）
   - 首页、设置、运行记录、准备与启动按钮已接入
   - `launcher://stage`、`launcher://exited` 与 `launcher://java-install` 事件已接通
@@ -43,7 +51,7 @@
   - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
   - 当前桌面端已支持独立实例目录；版本、运行库和资源文件仍共用
   - 安装版不会打包完整 JRE，首次使用按需下载到共享 Java 目录
-- 下一步：执行 Modrinth 安装计划、补齐加载器运行时、CurseForge / 完整 ZIP 导入
+- 下一步：完成 S4 微软登录，再补 CurseForge / 完整 ZIP 导入、整合包导出与安装事务回滚
 
 ## 1. 为什么先做 Spike
 
@@ -161,6 +169,8 @@ launcher-cli auth login
 退出条件：指定版本能安装、启动、进入主菜单。
 
 如果这一项在时间盒内无法稳定，记录具体阻塞点，不要用“再试几天”掩盖风险。
+
+当前实现状态（2026-12-09）：NeoForge `21.1.268` + Minecraft `1.21.1` 已通过官方 installer headless 安装并真实启动。Forge 尚未接入；当前工作目录为游戏根目录，installer 失败会保留部分文件并返回日志尾部，回滚需要后续事务层补齐。
 
 ### S6. Tauri 薄壳
 

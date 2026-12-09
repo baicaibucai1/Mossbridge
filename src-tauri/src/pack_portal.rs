@@ -80,6 +80,13 @@ pub async fn install_pack_instance(
         return Err(format!("整合包不存在：{}", pack_path.display()));
     }
 
+    let inspect_path = pack_path.clone();
+    let descriptor =
+        tauri::async_runtime::spawn_blocking(move || launcher_core::inspect_pack(&inspect_path))
+            .await
+            .map_err(|error| format!("整合包识别任务失败: {error}"))?
+            .map_err(|error| format!("整合包识别失败: {error:#}"))?;
+
     let state = state.inner().clone();
     if !try_mark_busy(&state) {
         return Err("已有任务正在进行，请等待当前操作结束".to_string());
@@ -95,6 +102,8 @@ pub async fn install_pack_instance(
     let created = match state.create_instance(&CreateInstanceRequest {
         name: name.to_string(),
         server: server.to_string(),
+        minecraft_version: descriptor.game_version.clone(),
+        loader: descriptor.loader.clone(),
     }) {
         Ok(instance) => instance,
         Err(error) => {

@@ -61,7 +61,19 @@ impl AppState {
         self.instances
             .write()
             .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
-            .create(&request.name, &request.server)
+            .create(request)
+    }
+
+    pub(crate) fn update_instance_runtime_for(
+        &self,
+        id: &str,
+        minecraft_version: Option<&str>,
+        loader: Option<launcher_core::LoaderRef>,
+    ) -> anyhow::Result<instances::InstanceView> {
+        self.instances
+            .write()
+            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
+            .update_runtime_for(id, minecraft_version, loader)
     }
 
     pub(crate) fn update_instance_server(

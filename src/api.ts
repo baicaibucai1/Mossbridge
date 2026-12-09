@@ -41,6 +41,8 @@ export interface GameInstance {
   name: string;
   server: string;
   gameRoot: string;
+  minecraftVersion: string | null;
+  loader: PackLoader | null;
   active: boolean;
 }
 
@@ -53,6 +55,8 @@ export interface InstanceList {
 export interface CreateInstanceRequest {
   name: string;
   server: string;
+  minecraftVersion?: string | null;
+  loader?: PackLoader | null;
 }
 
 export interface LaunchRequest {
@@ -235,6 +239,8 @@ const demoInstances: InstanceList = {
       name: "好友服务器",
       server: "mcp16.rhymc.com:1083",
       gameRoot: "浏览器预览模式",
+      minecraftVersion: "1.21.1",
+      loader: { kind: "neoForge", version: "21.1.268" },
       active: true,
     },
   ],

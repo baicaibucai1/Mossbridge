@@ -770,9 +770,9 @@ export default function App() {
       pushActivity(
         "preparing",
         loaderKind && loaderKind !== "vanilla"
-          ? `实例「${next.name}」的客户端文件已安装；${LOADER_LABELS[loaderKind]} 加载器运行时仍需后续安装`
+          ? `实例「${next.name}」的客户端文件已安装；首次启动将自动安装 ${LOADER_LABELS[loaderKind]} 运行时`
           : `实例「${next.name}」已创建，整合包安装完成`,
-        loaderKind && loaderKind !== "vanilla" ? "warning" : "success",
+        "success",
       );
       setInstanceDialogOpen(false);
       return true;

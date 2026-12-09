@@ -1,8 +1,8 @@
 use crate::instances::{CreateInstanceRequest, InstanceList, InstanceView};
 use crate::{AppState, mark_idle, try_mark_busy};
 use launcher_core::{
-    GamePaths, LaunchConfig, LoaderRef, PackContent, PackFormat, detect_java, http, inspect_pack,
-    install_version, launch, ping_server,
+    GamePaths, InstalledVersion, LaunchConfig, LoaderKind, LoaderRef, PackContent, PackFormat,
+    detect_java, http, inspect_pack, install_neoforge, install_version, launch, ping_server,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -130,6 +130,10 @@ fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
             .map(|runtime| runtime.path.display().to_string())
             .unwrap_or_else(|| "missing".to_string())
     );
+    let game_version = instance
+        .minecraft_version
+        .clone()
+        .unwrap_or_else(|| GAME_VERSION.to_string());
 
     Ok(LauncherStatus {
         launcher_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -145,7 +149,7 @@ fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
         java_error,
         java_required_major: REQUIRED_JAVA_MAJOR,
         java_install_supported: cfg!(all(windows, target_arch = "x86_64")),
-        game_version: GAME_VERSION.to_string(),
+        game_version,
     })
 }
 
@@ -362,16 +366,29 @@ pub async fn check_server_sync(
         return Err("服务器地址为空".to_string());
     }
 
-    let game_root = state
+    let state = state.inner().clone();
+    let instance = state
         .active_instance()
-        .map_err(|error| format!("读取当前实例失败: {error:#}"))?
-        .game_root;
-    tauri::async_runtime::spawn_blocking(move || {
+        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
+    let instance_id = instance.id;
+    let game_root = instance.game_root;
+    let status = tauri::async_runtime::spawn_blocking(move || {
         launcher_core::check_server_sync(&address, &game_root)
     })
     .await
-    .map_err(|error| format!("同步检查任务失败: {error}"))?
-    .map_err(|error| format!("同步检查失败: {error:#}"))
+    .map_err(|error| format!("同步检查任务失败: {error}"))?;
+    let status = status.map_err(|error| format!("同步检查失败: {error:#}"))?;
+
+    if status.supported
+        && let Err(error) = state.update_instance_runtime_for(
+            &instance_id,
+            status.minecraft.as_deref(),
+            status.loader.clone(),
+        )
+    {
+        log::warn!("could not persist server runtime metadata: {error:#}");
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -412,7 +429,7 @@ pub async fn prepare_game(
     if !try_mark_busy(&state) {
         return Err("已有任务正在进行，请等待当前操作结束".to_string());
     }
-    log::info!("preparing Minecraft {GAME_VERSION}");
+    log::info!("preparing active instance runtime");
 
     let app_for_task = app.clone();
     let install_root = state.install_root.clone();
@@ -424,22 +441,22 @@ pub async fn prepare_game(
         }
     };
     let instance_root = instance.game_root.clone();
+    let java_path = detect_java(&java_roots(&state), REQUIRED_JAVA_MAJOR)
+        .ok()
+        .map(|runtime| runtime.path);
     let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<PreparedGame> {
-        emit_stage(
-            &app_for_task,
-            "checking",
-            "正在检查 Minecraft 1.21.1 客户端",
-            "info",
-        );
+        emit_stage(&app_for_task, "checking", "正在检查实例运行环境", "info");
         let paths = GamePaths::new(install_root.clone());
         let client = http::client()?;
-        emit_stage(
-            &app_for_task,
-            "downloading",
-            "正在校验版本、资源与运行库",
-            "info",
-        );
-        let installed = install_version(&client, &paths, GAME_VERSION)?;
+        let installed = prepare_instance_runtime(
+            &client,
+            &paths,
+            &instance,
+            java_path.as_deref(),
+            |stage, message| {
+                emit_stage(&app_for_task, stage, message, "info");
+            },
+        )?;
         emit_stage(
             &app_for_task,
             "preparing",
@@ -481,7 +498,7 @@ pub async fn launch_game(
     let app_for_task = app.clone();
     let state_for_task = state.clone();
     let install_root = state.install_root.clone();
-    let instance_root = instance.game_root;
+    let instance_root = instance.game_root.clone();
     let java_path = java.path;
     let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<u32> {
         emit_stage(
@@ -492,13 +509,15 @@ pub async fn launch_game(
         );
         let paths = GamePaths::new(install_root);
         let client = http::client()?;
-        emit_stage(
-            &app_for_task,
-            "downloading",
-            "正在准备 Minecraft 1.21.1",
-            "info",
-        );
-        let installed = install_version(&client, &paths, GAME_VERSION)?;
+        let installed = prepare_instance_runtime(
+            &client,
+            &paths,
+            &instance,
+            Some(&java_path),
+            |stage, message| {
+                emit_stage(&app_for_task, stage, message, "info");
+            },
+        )?;
         emit_stage(&app_for_task, "preparing", "正在生成启动参数", "info");
 
         let config = LaunchConfig {
@@ -608,6 +627,62 @@ fn java_roots(state: &AppState) -> Vec<PathBuf> {
     }
 
     roots
+}
+
+fn prepare_instance_runtime<F>(
+    client: &reqwest::blocking::Client,
+    paths: &GamePaths,
+    instance: &crate::instances::ActiveInstance,
+    java: Option<&std::path::Path>,
+    mut emit: F,
+) -> anyhow::Result<InstalledVersion>
+where
+    F: FnMut(&str, String),
+{
+    let minecraft_version = instance
+        .minecraft_version
+        .as_deref()
+        .unwrap_or(GAME_VERSION);
+    let loader = instance.loader.as_ref();
+
+    match loader.map(|loader| loader.kind) {
+        None | Some(LoaderKind::Vanilla) => {
+            emit(
+                "downloading",
+                format!("正在校验 Minecraft {minecraft_version} 版本、资源与运行库"),
+            );
+            install_version(client, paths, minecraft_version)
+        }
+        Some(LoaderKind::NeoForge) => {
+            let loader = loader.expect("loader kind came from loader reference");
+            let java = java.ok_or_else(|| anyhow::anyhow!("安装 NeoForge 需要可用的 Java 21"))?;
+            emit(
+                "checking",
+                format!(
+                    "正在准备 Minecraft {minecraft_version} + NeoForge {}",
+                    loader.version
+                ),
+            );
+            let result = install_neoforge(
+                client,
+                paths,
+                minecraft_version,
+                &loader.version,
+                java,
+                |progress| emit(progress.stage, progress.message),
+            )?;
+            Ok(result.version)
+        }
+        Some(kind) => anyhow::bail!(
+            "当前版本尚未支持 {} 加载器，只能启动原版或 NeoForge",
+            match kind {
+                LoaderKind::Fabric => "Fabric",
+                LoaderKind::Quilt => "Quilt",
+                LoaderKind::Forge => "Forge",
+                LoaderKind::Vanilla | LoaderKind::NeoForge => unreachable!(),
+            }
+        ),
+    }
 }
 
 fn normalize_launch_request(mut request: LaunchRequest) -> Result<LaunchRequest, String> {

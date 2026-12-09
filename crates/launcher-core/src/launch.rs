@@ -21,11 +21,28 @@ pub struct LaunchConfig {
     pub server: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PreparedLaunch {
+    pub java: PathBuf,
+    pub jvm_args: Vec<String>,
+    pub main_class: String,
+    pub game_args: Vec<String>,
+    pub game_dir: PathBuf,
+}
+
 pub fn launch(
     version: &InstalledVersion,
     paths: &GamePaths,
     config: &LaunchConfig,
 ) -> Result<Child> {
+    prepare_launch(version, paths, config)?.spawn()
+}
+
+pub fn prepare_launch(
+    version: &InstalledVersion,
+    paths: &GamePaths,
+    config: &LaunchConfig,
+) -> Result<PreparedLaunch> {
     let mut config = LaunchConfig {
         game_dir: absolute_game_dir(&config.game_dir)?,
         ..config.clone()
@@ -101,7 +118,13 @@ pub fn launch(
         jvm_args.push("-cp".to_string());
         jvm_args.push(classpath.clone());
         let main_class = required_str(&version.version_json, "mainClass")?;
-        return spawn_java(&config.java, &jvm_args, main_class, &game_args, config);
+        return Ok(PreparedLaunch {
+            java: config.java.clone(),
+            jvm_args,
+            main_class: main_class.to_string(),
+            game_args,
+            game_dir: config.game_dir.clone(),
+        });
     }
 
     let game_section = version
@@ -112,7 +135,42 @@ pub fn launch(
     let game_args = collect_arguments(game_section, &features, &os, &substitutions);
     let main_class = required_str(&version.version_json, "mainClass")?;
 
-    spawn_java(&config.java, &jvm_args, main_class, &game_args, config)
+    Ok(PreparedLaunch {
+        java: config.java.clone(),
+        jvm_args,
+        main_class: main_class.to_string(),
+        game_args,
+        game_dir: config.game_dir.clone(),
+    })
+}
+
+impl PreparedLaunch {
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.java);
+        command
+            .args(&self.jvm_args)
+            .arg(&self.main_class)
+            .args(&self.game_args)
+            .current_dir(&self.game_dir)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        command
+    }
+
+    pub fn spawn(&self) -> Result<Child> {
+        println!(
+            "Launching Minecraft with {} (memory {})",
+            self.java.display(),
+            self.jvm_args
+                .iter()
+                .find(|argument| argument.starts_with("-Xmx"))
+                .cloned()
+                .unwrap_or_default()
+        );
+        self.command()
+            .spawn()
+            .with_context(|| format!("spawn Java process {}", self.java.display()))
+    }
 }
 
 fn build_feature_flags(has_custom_resolution: bool, server: Option<&str>) -> HashMap<String, bool> {
@@ -184,36 +242,6 @@ fn launch_substitutions(
     substitutions.insert("quickPlaySingleplayer".into(), String::new());
     substitutions.insert("quickPlayRealms".into(), String::new());
     substitutions
-}
-
-fn spawn_java(
-    java: &std::path::Path,
-    jvm_args: &[String],
-    main_class: &str,
-    game_args: &[String],
-    config: &LaunchConfig,
-) -> Result<Child> {
-    println!(
-        "Launching Minecraft with {} (memory {} MB)",
-        java.display(),
-        config.memory_mb.max(512)
-    );
-    if let Some(server) = &config.server {
-        println!("Quick play multiplayer: {server}");
-    }
-
-    let mut command = Command::new(java);
-    command
-        .args(jvm_args)
-        .arg(main_class)
-        .args(game_args)
-        .current_dir(&config.game_dir)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    command
-        .spawn()
-        .with_context(|| format!("spawn Java process {}", java.display()))
 }
 
 pub fn offline_uuid(username: &str) -> String {

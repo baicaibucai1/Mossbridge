@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use launcher_core::{
     GamePaths, LaunchConfig, apply_server_sync, check_server_sync_with_manifest, detect_java, http,
-    inspect_java, inspect_pack, install_temurin_jre, install_version, launch, ping_server,
+    inspect_java, inspect_pack, install_neoforge, install_temurin_jre, install_version, launch,
+    ping_server, prepare_launch, prepare_local_version,
 };
 use std::collections::HashMap;
 use std::env;
@@ -31,6 +32,7 @@ fn run() -> Result<()> {
         "doctor" => doctor(&args),
         "install" => install(&args),
         "java" => java_command(&args),
+        "loader" => loader_command(&args),
         "launch" => launch_command(&args),
         "pack" => pack_command(&args),
         "server" => server_command(&args),
@@ -41,6 +43,51 @@ fn run() -> Result<()> {
         }
         other => bail!("unknown command: {other} (use --help)"),
     }
+}
+
+fn loader_command(args: &[String]) -> Result<()> {
+    let Some(subcommand) = args.first() else {
+        bail!("missing loader subcommand (use `loader install`)");
+    };
+    match subcommand.as_str() {
+        "install" => loader_install(&args[1..]),
+        other => bail!("unknown loader subcommand: {other}"),
+    }
+}
+
+fn loader_install(args: &[String]) -> Result<()> {
+    let flags = parse_flags(args)?;
+    let kind = flag(&flags, "loader", "neoforge");
+    if kind != "neoforge" {
+        bail!("unsupported loader: {kind} (currently only neoforge)");
+    }
+    let minecraft = flag(&flags, "minecraft", DEFAULT_VERSION);
+    let loader_version = flags
+        .get("loader-version")
+        .context("missing --loader-version for loader install")?;
+    let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
+    let java = find_java(flags.get("java").map(String::as_str), &root)?;
+    let paths = GamePaths::new(root.clone());
+    let client = http::client()?;
+    let result = install_neoforge(
+        &client,
+        &paths,
+        &minecraft,
+        loader_version,
+        &java,
+        |progress| eprintln!("{}", progress.message),
+    )?;
+    println!(
+        "Installed {} (minecraft {}, {} classpath entries, reused={})",
+        result.loader_id,
+        minecraft,
+        result.version.classpath.len(),
+        result.reused
+    );
+    if let Some(hash) = result.installer_sha256 {
+        println!("installer sha256: {hash}");
+    }
+    Ok(())
 }
 
 fn java_command(args: &[String]) -> Result<()> {
@@ -237,7 +284,11 @@ fn launch_command(args: &[String]) -> Result<()> {
     let server = flags.get("server").cloned();
 
     let client = http::client()?;
-    let installed = install_version(&client, &paths, &version)?;
+    let installed = if paths.version_json(&version).is_file() {
+        prepare_local_version(&client, &paths, &version)?
+    } else {
+        install_version(&client, &paths, &version)?
+    };
 
     let config = LaunchConfig {
         java,
@@ -249,6 +300,19 @@ fn launch_command(args: &[String]) -> Result<()> {
         game_dir,
         server,
     };
+
+    if flags.contains_key("dry-run") {
+        let plan = prepare_launch(&installed, &paths, &config)?;
+        println!("java={}", plan.java.display());
+        for argument in &plan.jvm_args {
+            println!("jvm={argument}");
+        }
+        println!("main={}", plan.main_class);
+        for argument in &plan.game_args {
+            println!("game={argument}");
+        }
+        return Ok(());
+    }
 
     let mut child = launch(&installed, &paths, &config)?;
     let status = child.wait().context("wait for Minecraft process")?;
@@ -273,6 +337,10 @@ fn doctor(args: &[String]) -> Result<()> {
     print!("{}", String::from_utf8_lossy(&output.stderr));
     println!("root: {}", root.display());
     println!("default version: {DEFAULT_VERSION}");
+    match http::configured_proxy_display() {
+        Some(proxy) => println!("proxy: {proxy}"),
+        None => println!("proxy: none"),
+    }
     Ok(())
 }
 
@@ -315,9 +383,10 @@ fn parse_flags(args: &[String]) -> Result<HashMap<String, String>> {
             bail!("unexpected argument: {argument}");
         };
         index += 1;
-        let value = args
-            .get(index)
-            .with_context(|| format!("missing value for --{key}"))?;
+        let Some(value) = args.get(index).filter(|value| !value.starts_with("--")) else {
+            flags.insert(key.to_string(), "true".to_string());
+            continue;
+        };
         flags.insert(key.to_string(), value.clone());
         index += 1;
     }
@@ -338,10 +407,12 @@ fn print_help() {
 Commands:
   doctor   [--java <path>] [--root <dir>]
   install  [--version 1.21.1] [--root <dir>]
+  loader install --loader neoforge --loader-version <version>
+           [--minecraft 1.21.1] [--root <dir>] [--java <path>]
   java install [--root <dir>]
   launch   [--version 1.21.1] [--root <dir>] [--java <path>]
            [--username <name>] [--memory <mb>] [--width <px>] [--height <px>]
-           [--server <host:port>] [--game-dir <dir>]
+           [--server <host:port>] [--game-dir <dir>] [--dry-run]
   pack inspect <file.mrpack|zip>
   server status <host:port>
   server sync <host:port> [--root <dir>] [--manifest <url>]

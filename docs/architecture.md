@@ -486,10 +486,12 @@ V1 实现：
 Forge/NeoForge 的约束：
 
 - 只支持服务器实际使用的精确版本。
-- installer 在受控临时目录运行，不提升权限。
+- installer 在受控游戏目录运行，不提升权限。
 - 捕获 stdout/stderr，失败时保留日志。
-- 校验生成的 version JSON、libraries 和 processor 输出。
-- 失败必须可回滚，不能留下半安装实例。
+- 校验生成的 version JSON、加载器 client jar 和运行库下载结果。
+- 失败保留日志并明确报错；事务回滚仍需补强，不能把半安装状态当成成功。
+
+S5 实现补充：NeoForge 通过官方 installer 的 headless `--installClient` 安装，并在下载阶段校验 SHA-256。启动器只合并生成后的版本 JSON，不自行复刻 installer processors。Java installer 与 Rust HTTP 客户端共享代理探测；当前 Java 侧只传代理主机和端口，不传凭据。
 
 ### 9.3 启动窄腰
 
@@ -747,6 +749,8 @@ V1 完成时，以下场景必须走通：
 | 2026-12-09 | 服务端 CLI 迁移到 Rust 静态二进制 | 客户端和服务端共享 `mossbridge-protocol`；Linux 发布不再依赖 Python |
 | 2026-12-09 | 增加多服务器实例切换 | 实例拥有独立游戏目录；默认实例兼容现有 `minecraft` 数据 |
 | 2026-12-09 | 受管 Java 运行时移出游戏目录 | 自动安装 Temurin JRE 21，校验 SHA-256；避免整合包 overrides 写入可执行 Java |
+| 2026-12-09 | NeoForge 使用官方 installer headless 安装 | 安装器校验 SHA-256；启动器负责版本继承合并与启动计划，不复制 Forge 安装器逻辑 |
+| 2026-12-09 | 系统代理自动探测 | Windows 读取 Internet Settings；Rust HTTP 与 Java installer 共用主机/端口，展示时忽略用户信息 |
 
 ## 19. 后续扩展（非 V1）
 
