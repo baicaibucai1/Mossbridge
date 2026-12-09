@@ -12,9 +12,12 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   applyServerSync,
   checkServerSync,
+  choosePackDestination,
   choosePackFile,
+  clearCurseForgeApiKey,
   createInstance,
   downloadServerPack,
+  exportInstancePack,
   getAccountStatus,
   getLauncherStatus,
   getInstances,
@@ -25,6 +28,7 @@ import {
   isTauriRuntime,
   launchGame,
   listServerPacks,
+  setCurseForgeApiKey,
   signInMicrosoft,
   signOutMicrosoft,
   subscribeToLauncherEvents,
@@ -1599,6 +1603,7 @@ export default function App() {
           operationBusy={instanceBusy}
           error={instanceDialogError}
           tauriRuntime={tauriRuntime}
+          curseforgeKeyConfigured={status?.curseforgeKeyConfigured ?? false}
           busyMessage={
             busy || phase !== "idle" ? "游戏或任务进行中时不能切换实例" : undefined
           }
@@ -1620,6 +1625,13 @@ export default function App() {
           javaInstallMessage={javaInstallMessage}
           javaInstallError={javaInstallError}
           onInstallJava={handleInstallJava}
+          onCurseForgeKeyChanged={(configured) =>
+            setStatus((current) =>
+              current
+                ? { ...current, curseforgeKeyConfigured: configured }
+                : current,
+            )
+          }
           onChange={(patch) =>
             setSettings((current) => ({ ...current, ...patch }))
           }
@@ -1805,6 +1817,7 @@ function SettingsDialog({
   javaInstallMessage,
   javaInstallError,
   onInstallJava,
+  onCurseForgeKeyChanged,
   onChange,
   onClose,
 }: {
@@ -1817,10 +1830,20 @@ function SettingsDialog({
   javaInstallMessage: string | null;
   javaInstallError: string | null;
   onInstallJava: () => Promise<boolean>;
+  onCurseForgeKeyChanged: (configured: boolean) => void;
   onChange: (patch: Partial<Settings>) => void;
   onClose: () => void;
 }) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const [curseforgeKey, setCurseforgeKey] = useState("");
+  const [curseforgeBusy, setCurseforgeBusy] = useState<
+    "save" | "clear" | null
+  >(null);
+  const [curseforgeMessage, setCurseforgeMessage] = useState<string | null>(
+    null,
+  );
+  const [curseforgeError, setCurseforgeError] = useState<string | null>(null);
+  const curseforgeConfigured = status?.curseforgeKeyConfigured ?? false;
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -1839,6 +1862,45 @@ function SettingsDialog({
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [onClose]);
+
+  const handleSaveCurseForgeKey = async () => {
+    if (curseforgeBusy || !curseforgeKey.trim()) {
+      return;
+    }
+
+    setCurseforgeBusy("save");
+    setCurseforgeMessage(null);
+    setCurseforgeError(null);
+    try {
+      const next = await setCurseForgeApiKey(curseforgeKey.trim());
+      setCurseforgeKey("");
+      setCurseforgeMessage("API key 已保存到 Windows 凭据管理器");
+      onCurseForgeKeyChanged(next.configured);
+    } catch (reason) {
+      setCurseforgeError(errorMessage(reason));
+    } finally {
+      setCurseforgeBusy(null);
+    }
+  };
+
+  const handleClearCurseForgeKey = async () => {
+    if (curseforgeBusy || !curseforgeConfigured) {
+      return;
+    }
+
+    setCurseforgeBusy("clear");
+    setCurseforgeMessage(null);
+    setCurseforgeError(null);
+    try {
+      const next = await clearCurseForgeApiKey();
+      setCurseforgeMessage("已删除保存的 CurseForge API key");
+      onCurseForgeKeyChanged(next.configured);
+    } catch (reason) {
+      setCurseforgeError(errorMessage(reason));
+    } finally {
+      setCurseforgeBusy(null);
+    }
+  };
 
   return (
     <div
@@ -1941,6 +2003,76 @@ function SettingsDialog({
               />
               <small>切换实例时会保留各自的服务器地址与游戏文件。</small>
             </label>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-section-heading">
+              <h3>整合包下载</h3>
+              <span>
+                {curseforgeConfigured
+                  ? "CurseForge 已配置"
+                  : "CurseForge 未配置"}
+              </span>
+            </div>
+            <div className="settings-field">
+              <span>CurseForge API key</span>
+              <div className="settings-secret-row">
+                <input
+                  type="password"
+                  value={curseforgeKey}
+                  maxLength={256}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={
+                    curseforgeConfigured
+                      ? "已安全保存，输入新值可替换"
+                      : "粘贴个人 CurseForge API key"
+                  }
+                  disabled={curseforgeBusy !== null}
+                  onChange={(event) => setCurseforgeKey(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void handleSaveCurseForgeKey();
+                    }
+                  }}
+                />
+                <button
+                  className="button button-secondary"
+                  type="button"
+                  disabled={
+                    curseforgeBusy !== null || !curseforgeKey.trim()
+                  }
+                  onClick={() => void handleSaveCurseForgeKey()}
+                >
+                  {curseforgeBusy === "save" ? <Spinner /> : null}
+                  保存
+                </button>
+                <button
+                  className="text-button settings-key-clear"
+                  type="button"
+                  disabled={curseforgeBusy !== null || !curseforgeConfigured}
+                  onClick={() => void handleClearCurseForgeKey()}
+                >
+                  {curseforgeBusy === "clear" ? "清除中" : "清除"}
+                </button>
+              </div>
+              <small>
+                仅用于通过 CurseForge 官方 API 解析文件，保存在 Windows
+                凭据管理器，不会写入实例或设置文件。也可以设置环境变量
+                MOSSBRIDGE_CURSEFORGE_API_KEY。
+              </small>
+              {curseforgeMessage && (
+                <span className="settings-key-message" role="status">
+                  {curseforgeMessage}
+                </span>
+              )}
+              {curseforgeError && (
+                <span className="settings-install-error" role="alert">
+                  {curseforgeError}
+                </span>
+              )}
+            </div>
           </section>
 
           <section className="settings-section">
@@ -2146,6 +2278,7 @@ function InstanceDialog({
   error,
   busyMessage,
   tauriRuntime,
+  curseforgeKeyConfigured,
   onSwitch,
   onCreate,
   onInstallPack,
@@ -2157,6 +2290,7 @@ function InstanceDialog({
   error: string | null;
   busyMessage?: string;
   tauriRuntime: boolean;
+  curseforgeKeyConfigured: boolean;
   onSwitch: (id: string) => Promise<boolean>;
   onCreate: (name: string, server: string) => Promise<boolean>;
   onInstallPack: (
@@ -2182,13 +2316,23 @@ function InstanceDialog({
   const [localError, setLocalError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [installPending, setInstallPending] = useState(false);
+  const [includeUserFiles, setIncludeUserFiles] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
   const acceptPackPathRef = useRef<(path: string) => void>(() => undefined);
   const active =
     list.instances.find((instance) => instance.id === list.activeId) ?? null;
   const locked = busy || installPending;
   const closeLocked = operationBusy || installPending;
   const localActionBusy =
-    locked || packBusy || catalogBusy || downloadingId !== null;
+    locked ||
+    packBusy ||
+    catalogBusy ||
+    downloadingId !== null ||
+    exportBusy;
+  const curseforgeBlocked =
+    selectedPack?.inspection.format === "curseForge" &&
+    !curseforgeKeyConfigured;
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -2364,6 +2508,7 @@ function InstanceDialog({
       localActionBusy ||
       !selectedPack ||
       !selectedPack.inspection.installSupported ||
+      curseforgeBlocked ||
       !trimmedName ||
       !trimmedServer
     ) {
@@ -2383,6 +2528,40 @@ function InstanceDialog({
       );
     } finally {
       setInstallPending(false);
+    }
+  };
+
+  const handleExport = async () => {
+    if (localActionBusy || !active) {
+      return;
+    }
+
+    setLocalError(null);
+    setExportMessage(null);
+    try {
+      const safeName =
+        active.name
+          .replace(/[\\/:*?"<>|]/g, "-")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 80) || "Mossbridge 实例";
+      const destination = await choosePackDestination(`${safeName}.mrpack`);
+      if (!destination) {
+        return;
+      }
+
+      setExportBusy(true);
+      const report = await exportInstancePack({
+        destination,
+        includeUserFiles,
+      });
+      setExportMessage(
+        `已导出 ${report.fileCount} 个文件（${formatBytes(report.bytes)}）：${report.path}`,
+      );
+    } catch (reason) {
+      setLocalError(errorMessage(reason));
+    } finally {
+      setExportBusy(false);
     }
   };
 
@@ -2461,6 +2640,56 @@ function InstanceDialog({
             );
           })}
         </div>
+
+        {active && (
+          <section className="instance-export">
+            <div className="instance-create-heading">
+              <div>
+                <h3>导出当前实例</h3>
+                <p>
+                  将「{active.name}」整理为可重新导入的 .mrpack；默认不含存档与个人设置。
+                </p>
+              </div>
+            </div>
+            <div className="instance-export-controls">
+              <label className="instance-export-check">
+                <input
+                  type="checkbox"
+                  checked={includeUserFiles}
+                  disabled={localActionBusy}
+                  onChange={(event) =>
+                    setIncludeUserFiles(event.target.checked)
+                  }
+                />
+                <span>包含存档、选项与服务器列表</span>
+              </label>
+              <button
+                className="button button-secondary instance-export-button"
+                type="button"
+                disabled={localActionBusy}
+                onClick={() => void handleExport()}
+              >
+                {exportBusy ? (
+                  <>
+                    <Spinner />
+                    正在导出
+                  </>
+                ) : (
+                  <>
+                    <DownloadIcon />
+                    导出 .mrpack
+                  </>
+                )}
+              </button>
+            </div>
+            {exportMessage && (
+              <div className="instance-export-success" role="status">
+                <CheckIcon />
+                <span>{exportMessage}</span>
+              </div>
+            )}
+          </section>
+        )}
 
         <section className="instance-create">
           <div className="instance-create-heading">
@@ -2681,6 +2910,14 @@ function InstanceDialog({
                   </span>
                 </div>
               )}
+              {curseforgeBlocked && (
+                <div className="selected-pack-blocked">
+                  <WarningIcon />
+                  <span>
+                    尚未配置 CurseForge API key。请先在设置中保存，再创建此实例。
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -2692,6 +2929,7 @@ function InstanceDialog({
                 localActionBusy ||
                 !selectedPack ||
                 !selectedPack.inspection.installSupported ||
+                curseforgeBlocked ||
                 !name.trim() ||
                 !server.trim()
               }
@@ -3121,6 +3359,14 @@ function DownloadIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path d="M12 3v11m0 0 4-4m-4 4-4-4M5 17v3h14v-3" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="m5 12.5 4.4 4.4L19 7.4" />
     </svg>
   );
 }

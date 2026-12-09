@@ -2056,10 +2056,79 @@ input:focus-visible {
 }
 
 .instance-remote,
-.instance-local {
+.instance-local,
+.instance-export {
   margin-top: 15px;
   padding-top: 14px;
   border-top: 1px solid #edf1eb;
+}
+
+.instance-export-controls {
+  display: flex;
+  margin-top: 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.instance-export-check {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.instance-export-check input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+}
+
+.instance-export-check span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.instance-export-button {
+  height: 36px;
+  padding: 0 13px;
+  flex: 0 0 auto;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.instance-export-success {
+  display: flex;
+  margin-top: 10px;
+  padding: 9px 11px;
+  align-items: flex-start;
+  gap: 8px;
+  color: #2d6e43;
+  font-size: 11px;
+  line-height: 1.45;
+  border: 1px solid #cfe3d1;
+  border-radius: 8px;
+  background: #f3faf2;
+  overflow-wrap: anywhere;
+}
+
+.instance-export-success svg {
+  width: 14px;
+  height: 14px;
+  margin-top: 1px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .instance-section-label {
@@ -2829,6 +2898,36 @@ input:focus-visible {
   line-height: 1.45;
 }
 
+.settings-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-secret-row > input {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.settings-secret-row > .button {
+  height: 40px;
+  padding: 0 14px;
+  flex: 0 0 auto;
+  font-size: 11.5px;
+}
+
+.settings-key-clear {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  color: var(--muted);
+}
+
+.settings-key-message {
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
 .settings-range {
   width: 100%;
   height: 6px;
@@ -3483,6 +3582,34 @@ input:focus-visible {
 
   .instance-submit-row .button {
     width: 100%;
+  }
+
+  .instance-export-controls {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .instance-export-button {
+    width: 100%;
+  }
+
+  .instance-export-check span {
+    overflow: visible;
+    white-space: normal;
+  }
+
+  .settings-secret-row {
+    align-items: stretch;
+    flex-wrap: wrap;
+  }
+
+  .settings-secret-row > input {
+    flex-basis: 100%;
+  }
+
+  .settings-secret-row > .button {
+    flex: 1 1 auto;
   }
 
   .instance-blank {

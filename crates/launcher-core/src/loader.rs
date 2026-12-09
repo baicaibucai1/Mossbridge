@@ -1,19 +1,26 @@
 use crate::http;
 use crate::paths::GamePaths;
+use crate::transaction::FileTransaction;
 use crate::version::{InstalledVersion, install_version, prepare_local_version};
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
 
+use crate::{LoaderKind, LoaderRef};
+
 const NEOFORGE_MAVEN: &str = "https://maven.neoforged.net/releases";
+const FORGE_MAVEN: &str = "https://maven.minecraftforge.net";
+const FABRIC_META: &str = "https://meta.fabricmc.net/v2";
+const QUILT_META: &str = "https://meta.quiltmc.org/v3";
 const INSTALLER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const COMPLETE_MARKER: &str = ".mossbridge-complete";
 
 #[derive(Clone, Debug)]
 pub struct LoaderInstallProgress {
@@ -27,6 +34,60 @@ pub struct LoaderInstallResult {
     pub loader_id: String,
     pub installer_sha256: Option<String>,
     pub reused: bool,
+}
+
+pub fn install_loader<F>(
+    client: &Client,
+    paths: &GamePaths,
+    minecraft_version: &str,
+    loader: &LoaderRef,
+    java: Option<&Path>,
+    progress: F,
+) -> Result<LoaderInstallResult>
+where
+    F: FnMut(LoaderInstallProgress),
+{
+    match loader.kind {
+        LoaderKind::NeoForge => {
+            let java = java.context("安装 NeoForge 需要可用的 Java 21")?;
+            install_neoforge(
+                client,
+                paths,
+                minecraft_version,
+                &loader.version,
+                java,
+                progress,
+            )
+        }
+        LoaderKind::Forge => {
+            let java = java.context("安装 Forge 需要可用的 Java 21")?;
+            install_forge(
+                client,
+                paths,
+                minecraft_version,
+                &loader.version,
+                java,
+                progress,
+            )
+        }
+        LoaderKind::Fabric => install_profile_loader(
+            client,
+            paths,
+            minecraft_version,
+            &loader.version,
+            ProfileLoader::Fabric,
+            progress,
+        ),
+        LoaderKind::Quilt => install_profile_loader(
+            client,
+            paths,
+            minecraft_version,
+            &loader.version,
+            ProfileLoader::Quilt,
+            progress,
+        ),
+        LoaderKind::Vanilla => bail!("LoaderRef 不能是 Vanilla"),
+    }
 }
 
 pub fn install_neoforge<F>(
@@ -47,6 +108,7 @@ where
     }
 
     let loader_id = format!("neoforge-{loader_version}");
+    let version_dir = paths.version_dir(&loader_id);
     let version_json = paths.version_json(&loader_id);
     let patched_client = paths
         .libraries_dir()
@@ -54,7 +116,16 @@ where
         .join(loader_version)
         .join(format!("neoforge-{loader_version}-client.jar"));
 
-    if version_json.is_file() && patched_client.is_file() {
+    progress(LoaderInstallProgress {
+        stage: "checking",
+        message: format!("正在准备 Minecraft {minecraft_version} 原版文件"),
+    });
+    install_version(client, paths, minecraft_version)?;
+
+    if version_json.is_file()
+        && patched_client.is_file()
+        && complete_marker_matches(&version_dir, LoaderKind::NeoForge, loader_version)
+    {
         progress(LoaderInstallProgress {
             stage: "preparing",
             message: format!("NeoForge {loader_version} 已安装，正在校验运行库"),
@@ -67,12 +138,6 @@ where
             reused: true,
         });
     }
-
-    progress(LoaderInstallProgress {
-        stage: "checking",
-        message: format!("正在准备 Minecraft {minecraft_version} 原版文件"),
-    });
-    install_version(client, paths, minecraft_version)?;
 
     let installer_url = format!(
         "{NEOFORGE_MAVEN}/net/neoforged/neoforge/{loader_version}/neoforge-{loader_version}-installer.jar"
@@ -108,65 +173,21 @@ where
         bail!("NeoForge 安装器 SHA-256 校验失败");
     }
 
+    let mut transaction = FileTransaction::new(&paths.root, "neoforge-loader")?;
+    transaction.prepare_path(&version_dir)?;
+    transaction.prepare_path_preserve(&paths.root.join("launcher_profiles.json"))?;
     ensure_launcher_profiles(&paths.root)?;
 
-    let log_path = paths
-        .root
-        .join("logs")
-        .join("loaders")
-        .join(format!("neoforge-{loader_version}-install.log"));
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建加载器日志目录 {} 失败", parent.display()))?;
-    }
-    let log = File::create(&log_path)
-        .with_context(|| format!("创建加载器日志 {} 失败", log_path.display()))?;
-    let stderr = log.try_clone().context("复制加载器日志句柄失败")?;
+    let log_path = loader_log_path(paths, &format!("neoforge-{loader_version}"));
+    run_installer(
+        java,
+        &installer_path,
+        &paths.root,
+        &log_path,
+        &format!("NeoForge {loader_version}"),
+        &mut progress,
+    )?;
 
-    progress(LoaderInstallProgress {
-        stage: "installing",
-        message: format!("正在安装 NeoForge {loader_version}，首次安装需要下载运行库"),
-    });
-
-    let mut command = Command::new(java);
-    command
-        .arg("-Djava.awt.headless=true")
-        .args(java_proxy_arguments())
-        .arg("-jar")
-        .arg(&installer_path)
-        .arg("--installClient")
-        .arg(&paths.root)
-        .current_dir(&paths.root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(stderr));
-    hide_console_window(&mut command);
-
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("启动 NeoForge 安装器 {} 失败", java.display()))?;
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().context("查询 NeoForge 安装器状态失败")? {
-            break status;
-        }
-        if started.elapsed() > INSTALLER_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("NeoForge 安装超时。日志：{}", log_path.display());
-        }
-        thread::sleep(Duration::from_millis(500));
-    };
-
-    if !status.success() {
-        let tail = read_log_tail(&log_path, 16 * 1024).unwrap_or_default();
-        bail!(
-            "NeoForge 安装器退出码 {}。日志：{}\n{}",
-            status.code().unwrap_or(-1),
-            log_path.display(),
-            tail
-        );
-    }
     if !version_json.is_file() || !patched_client.is_file() {
         let tail = read_log_tail(&log_path, 16 * 1024).unwrap_or_default();
         bail!(
@@ -181,6 +202,8 @@ where
         message: "NeoForge 已安装，正在校验加载器运行库".to_string(),
     });
     let version = prepare_local_version(client, paths, &loader_id)?;
+    write_complete_marker(&version_dir, LoaderKind::NeoForge, loader_version)?;
+    transaction.commit()?;
     Ok(LoaderInstallResult {
         version,
         loader_id,
@@ -189,18 +212,494 @@ where
     })
 }
 
+pub fn install_forge<F>(
+    client: &Client,
+    paths: &GamePaths,
+    minecraft_version: &str,
+    loader_version: &str,
+    java: &Path,
+    mut progress: F,
+) -> Result<LoaderInstallResult>
+where
+    F: FnMut(LoaderInstallProgress),
+{
+    validate_version_component(minecraft_version, "Minecraft 版本")?;
+    let loader_version = loader_version
+        .trim()
+        .strip_prefix(&format!("{minecraft_version}-"))
+        .unwrap_or(loader_version.trim())
+        .to_string();
+    validate_version_component(&loader_version, "Forge 版本")?;
+    if !java.is_file() {
+        bail!("Java 可执行文件不存在：{}", java.display());
+    }
+
+    progress(LoaderInstallProgress {
+        stage: "checking",
+        message: format!("正在准备 Minecraft {minecraft_version} 原版文件"),
+    });
+    install_version(client, paths, minecraft_version)?;
+
+    if let Some(existing) =
+        find_installed_loader_version(paths, minecraft_version, LoaderKind::Forge, &loader_version)?
+        && complete_marker_matches(
+            &paths.version_dir(&existing),
+            LoaderKind::Forge,
+            &loader_version,
+        )
+    {
+        progress(LoaderInstallProgress {
+            stage: "preparing",
+            message: format!("Forge {loader_version} 已安装，正在校验运行库"),
+        });
+        let version = prepare_local_version(client, paths, &existing)?;
+        return Ok(LoaderInstallResult {
+            version,
+            loader_id: existing,
+            installer_sha256: None,
+            reused: true,
+        });
+    }
+
+    let installer_name = format!("forge-{minecraft_version}-{loader_version}-installer.jar");
+    let installer_url = format!(
+        "{FORGE_MAVEN}/net/minecraftforge/forge/{minecraft_version}-{loader_version}/{installer_name}"
+    );
+    let installer_dir = paths
+        .root
+        .join("downloads")
+        .join("loaders")
+        .join("forge")
+        .join(&loader_version);
+    fs::create_dir_all(&installer_dir)
+        .with_context(|| format!("创建加载器下载目录 {} 失败", installer_dir.display()))?;
+    let installer_path = installer_dir.join(&installer_name);
+
+    progress(LoaderInstallProgress {
+        stage: "downloading",
+        message: format!("正在获取 Forge {loader_version} 安装器校验值"),
+    });
+    let installer_sha256 = fetch_forge_installer(client, &installer_url, &installer_path)?;
+
+    let mut transaction = FileTransaction::new(&paths.root, "forge-loader")?;
+    for candidate in forge_version_candidates(minecraft_version, &loader_version) {
+        transaction.prepare_path(&paths.version_dir(&candidate))?;
+    }
+    transaction.prepare_path_preserve(&paths.root.join("launcher_profiles.json"))?;
+    ensure_launcher_profiles(&paths.root)?;
+
+    let log_path = loader_log_path(
+        paths,
+        &format!("forge-{minecraft_version}-{loader_version}"),
+    );
+    run_installer(
+        java,
+        &installer_path,
+        &paths.root,
+        &log_path,
+        &format!("Forge {loader_version}"),
+        &mut progress,
+    )?;
+
+    let loader_id = find_installed_loader_version(
+        paths,
+        minecraft_version,
+        LoaderKind::Forge,
+        &loader_version,
+    )?
+    .with_context(|| {
+        format!(
+            "Forge 安装器未生成可识别的版本清单。日志：{}",
+            log_path.display()
+        )
+    })?;
+    progress(LoaderInstallProgress {
+        stage: "preparing",
+        message: "Forge 已安装，正在校验加载器运行库".to_string(),
+    });
+    let version = prepare_local_version(client, paths, &loader_id)?;
+    write_complete_marker(
+        &paths.version_dir(&loader_id),
+        LoaderKind::Forge,
+        &loader_version,
+    )?;
+    transaction.commit()?;
+    Ok(LoaderInstallResult {
+        version,
+        loader_id,
+        installer_sha256: Some(installer_sha256),
+        reused: false,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ProfileLoader {
+    Fabric,
+    Quilt,
+}
+
+fn install_profile_loader<F>(
+    client: &Client,
+    paths: &GamePaths,
+    minecraft_version: &str,
+    loader_version: &str,
+    loader: ProfileLoader,
+    mut progress: F,
+) -> Result<LoaderInstallResult>
+where
+    F: FnMut(LoaderInstallProgress),
+{
+    validate_version_component(minecraft_version, "Minecraft 版本")?;
+    validate_version_component(loader_version, "加载器版本")?;
+    let (kind, prefix, meta) = match loader {
+        ProfileLoader::Fabric => (LoaderKind::Fabric, "fabric-loader", FABRIC_META),
+        ProfileLoader::Quilt => (LoaderKind::Quilt, "quilt-loader", QUILT_META),
+    };
+    let loader_id = format!("{prefix}-{loader_version}-{minecraft_version}");
+    let version_dir = paths.version_dir(&loader_id);
+    let version_json = paths.version_json(&loader_id);
+
+    progress(LoaderInstallProgress {
+        stage: "checking",
+        message: format!(
+            "正在准备 Minecraft {minecraft_version} + {}",
+            loader_label(kind)
+        ),
+    });
+    install_version(client, paths, minecraft_version)?;
+
+    if version_json.is_file() && complete_marker_matches(&version_dir, kind, loader_version) {
+        progress(LoaderInstallProgress {
+            stage: "preparing",
+            message: format!(
+                "{} {loader_version} 已安装，正在校验运行库",
+                loader_label(kind)
+            ),
+        });
+        let version = prepare_local_version(client, paths, &loader_id)?;
+        return Ok(LoaderInstallResult {
+            version,
+            loader_id,
+            installer_sha256: None,
+            reused: true,
+        });
+    }
+
+    progress(LoaderInstallProgress {
+        stage: "downloading",
+        message: format!("正在获取 {} {loader_version} Profile", loader_label(kind)),
+    });
+    let url = format!("{meta}/versions/loader/{minecraft_version}/{loader_version}/profile/json");
+    let mut profile = http::get_json::<Value>(client, &url)
+        .with_context(|| format!("获取 {} Profile 失败", loader_label(kind)))?;
+    let inherits = profile.get("inheritsFrom").and_then(Value::as_str);
+    if inherits != Some(minecraft_version) {
+        bail!(
+            "{} Profile 继承版本不是 {minecraft_version}",
+            loader_label(kind)
+        );
+    }
+    if profile
+        .get("mainClass")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        bail!("{} Profile 缺少 mainClass", loader_label(kind));
+    }
+    let object = profile
+        .as_object_mut()
+        .context("加载器 Profile 不是 JSON 对象")?;
+    object.insert("id".to_string(), Value::String(loader_id.clone()));
+
+    let mut transaction = FileTransaction::new(&paths.root, prefix)?;
+    transaction.prepare_path(&version_dir)?;
+    if let Some(parent) = version_json.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建版本目录 {} 失败", parent.display()))?;
+    }
+    let temporary =
+        version_json.with_extension(format!("json.tmp-{}-{}", std::process::id(), unix_nanos()));
+    let result = (|| -> Result<()> {
+        let mut file = File::create(&temporary)
+            .with_context(|| format!("创建版本清单 {} 失败", temporary.display()))?;
+        serde_json::to_writer_pretty(&mut file, &profile)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        fs::rename(&temporary, &version_json)
+            .with_context(|| format!("保存版本清单 {} 失败", version_json.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result?;
+
+    progress(LoaderInstallProgress {
+        stage: "preparing",
+        message: format!("{} 已下载，正在准备运行库", loader_label(kind)),
+    });
+    let version = prepare_local_version(client, paths, &loader_id)?;
+    write_complete_marker(&version_dir, kind, loader_version)?;
+    transaction.commit()?;
+    Ok(LoaderInstallResult {
+        version,
+        loader_id,
+        installer_sha256: None,
+        reused: false,
+    })
+}
+
+fn run_installer<F>(
+    java: &Path,
+    installer_path: &Path,
+    root: &Path,
+    log_path: &Path,
+    label: &str,
+    progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(LoaderInstallProgress),
+{
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建加载器日志目录 {} 失败", parent.display()))?;
+    }
+    let log = File::create(log_path)
+        .with_context(|| format!("创建加载器日志 {} 失败", log_path.display()))?;
+    let stderr = log.try_clone().context("复制加载器日志句柄失败")?;
+    progress(LoaderInstallProgress {
+        stage: "installing",
+        message: format!("正在安装 {label}，首次安装需要下载运行库"),
+    });
+
+    let mut command = Command::new(java);
+    command
+        .arg("-Djava.awt.headless=true")
+        .args(java_proxy_arguments())
+        .arg("-jar")
+        .arg(installer_path)
+        .arg("--installClient")
+        .arg(root)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(stderr));
+    hide_console_window(&mut command);
+
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("启动 {label} 安装器 {} 失败", java.display()))?;
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().context("查询安装器状态失败")? {
+            break status;
+        }
+        if started.elapsed() > INSTALLER_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{label} 安装超时。日志：{}", log_path.display());
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+    if !status.success() {
+        let tail = read_log_tail(log_path, 16 * 1024).unwrap_or_default();
+        bail!(
+            "{label} 安装器退出码 {}。日志：{}\n{}",
+            status.code().unwrap_or(-1),
+            log_path.display(),
+            tail
+        );
+    }
+    Ok(())
+}
+
+fn find_installed_loader_version(
+    paths: &GamePaths,
+    minecraft_version: &str,
+    kind: LoaderKind,
+    loader_version: &str,
+) -> Result<Option<String>> {
+    let versions = match fs::read_dir(paths.versions_dir()) {
+        Ok(versions) => versions,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("读取版本目录失败"),
+    };
+    let mut matches = Vec::new();
+    for entry in versions.take(512) {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let json_path = entry.path().join(format!("{id}.json"));
+        let profile = match serde_json::from_reader::<_, Value>(
+            File::open(&json_path).with_context(|| format!("打开 {} 失败", json_path.display()))?,
+        ) {
+            Ok(profile) => profile,
+            Err(_) => continue,
+        };
+        if profile.get("inheritsFrom").and_then(Value::as_str) != Some(minecraft_version) {
+            continue;
+        }
+        if version_profile_matches(&id, &profile, kind, loader_version) {
+            matches.push(id);
+        }
+    }
+    matches.sort();
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.pop()),
+        _ => bail!(
+            "发现多个匹配的 {} 版本：{}",
+            loader_label(kind),
+            matches.join(", ")
+        ),
+    }
+}
+
+fn version_profile_matches(
+    id: &str,
+    profile: &Value,
+    kind: LoaderKind,
+    loader_version: &str,
+) -> bool {
+    let libraries = profile
+        .get("libraries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    libraries.iter().any(|library| {
+        let Some(name) = library.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        let parts = name.split(':').collect::<Vec<_>>();
+        if parts.len() < 3 {
+            return false;
+        }
+        let group = parts[0];
+        let artifact = parts[1];
+        let version = parts[2];
+        match kind {
+            LoaderKind::Forge => {
+                group == "net.minecraftforge"
+                    && matches!(artifact, "forge" | "fmlloader")
+                    && (version == loader_version
+                        || version.ends_with(&format!("-{loader_version}")))
+            }
+            LoaderKind::NeoForge => {
+                group == "net.neoforged" && artifact == "neoforge" && version == loader_version
+            }
+            LoaderKind::Fabric => {
+                group == "net.fabricmc" && artifact == "fabric-loader" && version == loader_version
+            }
+            LoaderKind::Quilt => {
+                group == "org.quiltmc" && artifact == "quilt-loader" && version == loader_version
+            }
+            LoaderKind::Vanilla => false,
+        }
+    }) || match kind {
+        LoaderKind::Forge => id.contains("forge") && id.ends_with(loader_version),
+        LoaderKind::NeoForge => id == format!("neoforge-{loader_version}"),
+        LoaderKind::Fabric => id == format!("fabric-loader-{loader_version}"),
+        LoaderKind::Quilt => id == format!("quilt-loader-{loader_version}"),
+        LoaderKind::Vanilla => false,
+    }
+}
+
+fn forge_version_candidates(minecraft_version: &str, loader_version: &str) -> Vec<String> {
+    vec![
+        format!("{minecraft_version}-forge-{loader_version}"),
+        format!("forge-{minecraft_version}-{loader_version}"),
+        format!("forge-{loader_version}"),
+    ]
+}
+
+fn loader_label(kind: LoaderKind) -> &'static str {
+    match kind {
+        LoaderKind::Vanilla => "Vanilla",
+        LoaderKind::Fabric => "Fabric",
+        LoaderKind::Quilt => "Quilt",
+        LoaderKind::Forge => "Forge",
+        LoaderKind::NeoForge => "NeoForge",
+    }
+}
+
+fn complete_marker_matches(version_dir: &Path, kind: LoaderKind, version: &str) -> bool {
+    let marker = version_dir.join(COMPLETE_MARKER);
+    let Ok(text) = fs::read_to_string(marker) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    lines.next() == Some(loader_label(kind)) && lines.next() == Some(version)
+}
+
+fn write_complete_marker(version_dir: &Path, kind: LoaderKind, version: &str) -> Result<()> {
+    let marker = version_dir.join(COMPLETE_MARKER);
+    fs::write(&marker, format!("{}\n{version}\n", loader_label(kind)))
+        .with_context(|| format!("写入加载器完成标记 {} 失败", marker.display()))
+}
+
+fn loader_log_path(paths: &GamePaths, name: &str) -> PathBuf {
+    paths
+        .root
+        .join("logs")
+        .join("loaders")
+        .join(format!("{name}-install.log"))
+}
+
+fn fetch_forge_installer(
+    client: &Client,
+    installer_url: &str,
+    installer_path: &Path,
+) -> Result<String> {
+    if let Ok(expected) = fetch_sha256(client, installer_url) {
+        http::download_if_needed_sha256(
+            client,
+            installer_url,
+            installer_path,
+            Some(&expected),
+            None,
+        )?;
+        let actual = http::sha256_file(installer_path)?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            bail!("Forge 安装器 SHA-256 校验失败");
+        }
+        return Ok(actual);
+    }
+
+    let expected = fetch_checksum(client, &format!("{installer_url}.sha1"), 40, "Forge SHA-1")?;
+    http::download_if_needed(client, installer_url, installer_path, Some(&expected), None)?;
+    let actual = http::sha1_file(installer_path)?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        bail!("Forge 安装器 SHA-1 校验失败");
+    }
+    Ok(format!("sha1:{actual}"))
+}
+
 fn fetch_sha256(client: &Client, artifact_url: &str) -> Result<String> {
-    let url = format!("{artifact_url}.sha256");
+    fetch_checksum(client, &format!("{artifact_url}.sha256"), 64, "SHA-256")
+}
+
+fn fetch_checksum(
+    client: &Client,
+    checksum_url: &str,
+    length: usize,
+    label: &str,
+) -> Result<String> {
     let response = client
-        .get(&url)
+        .get(checksum_url)
         .send()
-        .with_context(|| format!("GET {url}"))?
+        .with_context(|| format!("GET {checksum_url}"))?
         .error_for_status()
-        .with_context(|| format!("HTTP 状态异常：{url}"))?;
-    let text = response.text().context("读取 NeoForge SHA-256 失败")?;
-    let hash = text.trim().to_ascii_lowercase();
-    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("NeoForge 安装器 SHA-256 格式无效");
+        .with_context(|| format!("HTTP 状态异常：{checksum_url}"))?;
+    let text = response.text().context("读取安装器校验值失败")?;
+    let hash = text
+        .split_whitespace()
+        .next()
+        .context("安装器校验值为空")?
+        .to_ascii_lowercase();
+    if hash.len() != length || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("{label} 格式无效");
     }
     Ok(hash)
 }
@@ -208,7 +707,7 @@ fn fetch_sha256(client: &Client, artifact_url: &str) -> Result<String> {
 fn ensure_launcher_profiles(root: &Path) -> Result<()> {
     let path = root.join("launcher_profiles.json");
     if path.is_file() {
-        let value: serde_json::Value = serde_json::from_reader(
+        let value: Value = serde_json::from_reader(
             File::open(&path).with_context(|| format!("打开 {} 失败", path.display()))?,
         )
         .with_context(|| format!("{} 不是有效 JSON", path.display()))?;
@@ -218,7 +717,8 @@ fn ensure_launcher_profiles(root: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let temporary = path.with_extension("json.tmp");
+    let temporary =
+        path.with_extension(format!("json.tmp-{}-{}", std::process::id(), unix_nanos()));
     let mut file =
         File::create(&temporary).with_context(|| format!("创建 {} 失败", temporary.display()))?;
     serde_json::to_writer_pretty(
@@ -287,6 +787,13 @@ fn validate_version_component(value: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn unix_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default()
+}
+
 #[cfg(windows)]
 fn hide_console_window(command: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -295,3 +802,113 @@ fn hide_console_window(command: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_console_window(_command: &mut Command) {}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        complete_marker_matches, forge_version_candidates, version_profile_matches,
+        write_complete_marker,
+    };
+    use crate::LoaderKind;
+    use serde_json::json;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn matches_fabric_and_quilt_loader_profiles() {
+        let fabric = json!({
+            "libraries": [
+                {"name": "net.fabricmc:fabric-loader:0.16.14"}
+            ]
+        });
+        assert!(version_profile_matches(
+            "fabric-loader-0.16.14-1.21.1",
+            &fabric,
+            LoaderKind::Fabric,
+            "0.16.14"
+        ));
+
+        let quilt = json!({
+            "libraries": [
+                {"name": "org.quiltmc:quilt-loader:0.30.2"}
+            ]
+        });
+        assert!(version_profile_matches(
+            "quilt-loader-0.30.2-1.21.1",
+            &quilt,
+            LoaderKind::Quilt,
+            "0.30.2"
+        ));
+        assert!(!version_profile_matches(
+            "fabric-loader-0.16.14-1.21.1",
+            &fabric,
+            LoaderKind::Fabric,
+            "0.16.15"
+        ));
+    }
+
+    #[test]
+    fn matches_forge_and_neoforge_profiles() {
+        let forge = json!({
+            "libraries": [
+                {"name": "net.minecraftforge:forge:1.21.1-52.1.20"}
+            ]
+        });
+        assert!(version_profile_matches(
+            "1.21.1-forge-52.1.20",
+            &forge,
+            LoaderKind::Forge,
+            "52.1.20"
+        ));
+        assert_eq!(
+            forge_version_candidates("1.21.1", "52.1.20"),
+            vec![
+                "1.21.1-forge-52.1.20".to_string(),
+                "forge-1.21.1-52.1.20".to_string(),
+                "forge-52.1.20".to_string()
+            ]
+        );
+
+        let neoforge = json!({
+            "libraries": [
+                {"name": "net.neoforged:neoforge:21.1.268"}
+            ]
+        });
+        assert!(version_profile_matches(
+            "neoforge-21.1.268",
+            &neoforge,
+            LoaderKind::NeoForge,
+            "21.1.268"
+        ));
+    }
+
+    #[test]
+    fn loader_marker_requires_matching_kind_and_version() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "mossbridge-loader-marker-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).expect("create marker directory");
+        write_complete_marker(&directory, LoaderKind::Forge, "52.1.20").expect("write marker");
+        assert!(complete_marker_matches(
+            &directory,
+            LoaderKind::Forge,
+            "52.1.20"
+        ));
+        assert!(!complete_marker_matches(
+            &directory,
+            LoaderKind::Forge,
+            "52.1.21"
+        ));
+        assert!(!complete_marker_matches(
+            &directory,
+            LoaderKind::NeoForge,
+            "52.1.20"
+        ));
+        fs::remove_dir_all(directory).expect("remove marker directory");
+    }
+}

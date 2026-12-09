@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, bail};
 use launcher_core::{
-    GamePaths, LaunchConfig, apply_server_sync, authenticate_with_device_code,
-    check_server_sync_with_manifest, detect_java, http, inspect_java, inspect_pack,
-    install_neoforge, install_temurin_jre, install_version, launch, microsoft_client_id,
-    ping_server, prepare_launch, prepare_local_version, refresh_saved_account, saved_profile,
-    sign_out,
+    GamePaths, LaunchConfig, LoaderKind, LoaderRef, PackExportOptions, PackInstallOptions,
+    apply_server_sync, authenticate_with_device_code, check_server_sync_with_manifest,
+    configured_curseforge_api_key, detect_java, export_instance_mrpack, http, inspect_java,
+    inspect_pack, install_loader, install_pack_with_options, install_temurin_jre, install_version,
+    launch, microsoft_client_id, ping_server, prepare_launch, prepare_local_version,
+    refresh_saved_account, saved_profile, sign_out,
 };
 use std::collections::HashMap;
 use std::env;
@@ -118,23 +119,29 @@ fn loader_command(args: &[String]) -> Result<()> {
 fn loader_install(args: &[String]) -> Result<()> {
     let flags = parse_flags(args)?;
     let kind = flag(&flags, "loader", "neoforge");
-    if kind != "neoforge" {
-        bail!("unsupported loader: {kind} (currently only neoforge)");
-    }
+    let kind = parse_loader_kind(&kind)?;
     let minecraft = flag(&flags, "minecraft", DEFAULT_VERSION);
     let loader_version = flags
         .get("loader-version")
         .context("missing --loader-version for loader install")?;
     let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
-    let java = find_java(flags.get("java").map(String::as_str), &root)?;
     let paths = GamePaths::new(root.clone());
     let client = http::client()?;
-    let result = install_neoforge(
+    let java = if matches!(kind, LoaderKind::Forge | LoaderKind::NeoForge) {
+        Some(find_java(flags.get("java").map(String::as_str), &root)?)
+    } else {
+        None
+    };
+    let loader = LoaderRef {
+        kind,
+        version: loader_version.clone(),
+    };
+    let result = install_loader(
         &client,
         &paths,
         &minecraft,
-        loader_version,
-        &java,
+        &loader,
+        java.as_deref(),
         |progress| eprintln!("{}", progress.message),
     )?;
     println!(
@@ -193,6 +200,8 @@ fn pack_command(args: &[String]) -> Result<()> {
 
     match subcommand.as_str() {
         "inspect" => pack_inspect(&args[1..]),
+        "install" => pack_install(&args[1..]),
+        "export" => pack_export(&args[1..]),
         other => bail!("unknown pack subcommand: {other}"),
     }
 }
@@ -215,6 +224,94 @@ fn pack_inspect(args: &[String]) -> Result<()> {
         serde_json::to_string_pretty(&descriptor).context("serialize pack descriptor")?
     );
     Ok(())
+}
+
+fn pack_install(args: &[String]) -> Result<()> {
+    let (path, flags) = match args {
+        [path, remaining @ ..] if !path.starts_with("--") => {
+            (PathBuf::from(path), parse_flags(remaining)?)
+        }
+        _ => {
+            let flags = parse_flags(args)?;
+            let path = flags
+                .get("path")
+                .context("missing pack path (use `pack install <file> --root <dir>`)")?;
+            (PathBuf::from(path), flags)
+        }
+    };
+    let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
+    let api_key = match flags.get("curseforge-api-key") {
+        Some(value) => Some(value.clone()),
+        None => configured_curseforge_api_key()?,
+    };
+    let options = PackInstallOptions {
+        curseforge_api_key: api_key,
+    };
+    let report = install_pack_with_options(&path, &root, &options, |progress| {
+        eprintln!(
+            "installing {}/{}: {}",
+            progress.current, progress.total, progress.path
+        );
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).context("serialize pack install report")?
+    );
+    Ok(())
+}
+
+fn pack_export(args: &[String]) -> Result<()> {
+    let flags = parse_flags(args)?;
+    let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
+    let output = PathBuf::from(
+        flags
+            .get("output")
+            .context("missing --output for pack export")?,
+    );
+    let name = flag(&flags, "name", "Mossbridge 实例");
+    let version = flag(&flags, "version", "1.0.0");
+    let game_version = flag(&flags, "minecraft", DEFAULT_VERSION);
+    let loader_kind = parse_loader_kind(&flag(&flags, "loader", "vanilla"))?;
+    let loader = if loader_kind == LoaderKind::Vanilla {
+        None
+    } else {
+        Some(LoaderRef {
+            kind: loader_kind,
+            version: flags
+                .get("loader-version")
+                .context("missing --loader-version for pack export")?
+                .clone(),
+        })
+    };
+    let options = PackExportOptions {
+        name,
+        version,
+        game_version,
+        loader,
+        include_user_files: flags.contains_key("include-user-files"),
+    };
+    let report = export_instance_mrpack(&root, &output, &options, |progress| {
+        eprintln!(
+            "exporting {}/{}: {}",
+            progress.current, progress.total, progress.path
+        );
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).context("serialize pack export report")?
+    );
+    Ok(())
+}
+
+fn parse_loader_kind(value: &str) -> Result<LoaderKind> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "vanilla" => Ok(LoaderKind::Vanilla),
+        "fabric" => Ok(LoaderKind::Fabric),
+        "quilt" => Ok(LoaderKind::Quilt),
+        "forge" => Ok(LoaderKind::Forge),
+        "neoforge" | "neo-forge" => Ok(LoaderKind::NeoForge),
+        other => bail!("unsupported loader: {other}"),
+    }
 }
 
 fn server_command(args: &[String]) -> Result<()> {
@@ -481,7 +578,7 @@ Commands:
   auth logout
   doctor   [--java <path>] [--root <dir>]
   install  [--version 1.21.1] [--root <dir>]
-  loader install --loader neoforge --loader-version <version>
+  loader install --loader <vanilla|fabric|quilt|forge|neoforge> --loader-version <version>
            [--minecraft 1.21.1] [--root <dir>] [--java <path>]
   java install [--root <dir>]
   launch   [--version 1.21.1] [--root <dir>] [--java <path>]
@@ -489,6 +586,10 @@ Commands:
            [--server <host:port>] [--game-dir <dir>] [--online]
            [--client-id <azure-app-id>] [--dry-run]
   pack inspect <file.mrpack|zip>
+  pack install <file.mrpack|zip> [--root <dir>] [--curseforge-api-key <key>]
+  pack export [--root <dir>] --output <file.mrpack> [--name <name>] [--version <ver>]
+              [--minecraft 1.21.1] [--loader <kind>] [--loader-version <ver>]
+              [--include-user-files]
   server status <host:port>
   server sync <host:port> [--root <dir>] [--manifest <url>]
   server update <host:port> [--root <dir>] [--manifest <url>]

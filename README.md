@@ -4,12 +4,12 @@
 
 ## 当前状态
 
-- 阶段：S1 原版启动、S2 Java 检测与自动安装、S3 包体识别、S5 NeoForge 运行时已完成；S4 微软登录已实现，等待 Azure client ID 做真实联调，Tauri 2 安装版 UI 已可运行
+- 阶段：S1 原版启动、S2 Java 检测与自动安装、S3 包体识别与导入、S5 四类加载器运行时已完成；S4 微软登录已实现，等待 Azure client ID 做真实联调，Tauri 2 安装版 UI 已可运行
 - 平台：Windows 10/11 x64（V1）
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、微软设备码登录与安全凭据存储、Java 21 检测与 Temurin JRE 自动安装、NeoForge 运行时自动安装、客户端检查/安装、Modrinth `.mrpack` / CurseForge / MultiMC / 完整实例 ZIP 识别、Modrinth 客户端文件安装、服务端整合包目录与 Bearer 鉴权、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
+- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、微软设备码登录与安全凭据存储、Java 21 检测与 Temurin JRE 自动安装、NeoForge / Forge / Fabric / Quilt 运行时安装、客户端文件事务化安装与失败回滚、Modrinth `.mrpack` / CurseForge / 完整实例 ZIP 导入、MultiMC 识别、实例导出 `.mrpack`、服务端整合包目录与 Bearer 鉴权、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
 - 安装包：`target/release/bundle/nsis/Mossbridge_0.1.0_x64-setup.exe`
 - 最后更新：2026-12-09
 
@@ -45,11 +45,11 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
 - `%APPDATA%\Mossbridge\instances.json`：实例名称、服务器地址和当前实例。
 - `%APPDATA%\Mossbridge\java\runtime\temurin-21`：Mossbridge 管理的 Java 运行时，位于游戏目录之外，避免整合包覆盖文件被误当成 Java。
 
-左侧底部的“实例管理”入口可切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。实例管理可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack` / `.zip`；Modrinth 包会创建独立实例并安装客户端文件，CurseForge、MultiMC/Prism 和完整实例 ZIP 当前只做识别与展示。关闭主窗口时应用会隐藏到系统托盘通知区域，不在任务栏保留窗口；点击托盘图标或菜单可重新打开，托盘菜单也可彻底退出。
+左侧底部的“实例管理”入口可切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。实例管理可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack` / `.zip`；Modrinth、CurseForge 和元数据完整的完整实例 ZIP 会创建独立实例并安装客户端文件，MultiMC/Prism 当前只做识别与展示。实例管理中的“导出当前实例”可以生成可重新导入的 `.mrpack`，默认不含存档和个人设置。关闭主窗口时应用会隐藏到系统托盘通知区域，不在任务栏保留窗口；点击托盘图标或菜单可重新打开，托盘菜单也可彻底退出。
 
 首次以 Mossbridge 启动时，如果新数据目录不存在且旧目录 `%APPDATA%\MCLauncher\minecraft` 存在，启动器会尝试将旧目录原子迁移到新位置；迁移失败时继续使用旧目录，保证已有客户端仍可启动。
 
-实例记录会保存 Minecraft 版本和加载器。当前默认实例使用 Minecraft `1.21.1` + NeoForge `21.1.268`；从整合包或服务端同步清单读到版本信息后会自动更新实例记录。首次启动缺少加载器运行时时，启动器调用官方 NeoForge installer 的 headless `--installClient` 流程，安装前校验 installer 的 SHA-256，日志写入游戏目录下的 `logs/loaders/`。安装期间会阻止重复启动任务；安装失败时保留日志并直接报错，不把半安装状态标记为完成。
+实例记录会保存 Minecraft 版本和加载器。当前默认实例使用 Minecraft `1.21.1` + NeoForge `21.1.268`；从整合包或服务端同步清单读到版本信息后会自动更新实例记录。首次启动缺少加载器运行时时，启动器按实例选择 NeoForge、Forge、Fabric 或 Quilt：NeoForge/Forge 调用官方 installer 的 headless `--installClient` 流程并校验安装器哈希，Fabric/Quilt 使用官方 meta profile；日志写入游戏目录下的 `logs/loaders/`。加载器安装和整合包写入使用事务日志，失败会恢复旧版本目录和 `launcher_profiles.json`；安装期间会阻止重复启动任务。
 
 启动器会按以下顺序查找 Java 21：`MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、受管运行时、`JAVA_HOME`、Windows 注册表与常见安装目录、`PATH`。没有可用 Java 时，首页和设置页可以一键安装 Eclipse Temurin JRE 21：元数据来自 Adoptium，优先使用清华镜像下载，失败后回退到 Adoptium 官方 GitHub Release；安装前校验 Adoptium 提供的 SHA-256 与文件大小，安装后执行 `java -version` 复验。自动安装当前仅支持 Windows x64。
 
@@ -115,11 +115,13 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 整合包识别支持四类包体：
 
 - Modrinth `.mrpack`：读取 `modrinth.index.json`，解析 Minecraft/加载器版本、文件哈希、下载源、`env` 标记与 `overrides`。
-- CurseForge：校验 `manifestType = minecraftModpack`、`manifestVersion = 1`、`minecraft.version` 与 primary 加载器，输出 `projectID/fileID` 引用和 `overrides` 计数；文件解析尚未接入，不能直接安装。
+- CurseForge：校验 `manifestType = minecraftModpack`、`manifestVersion = 1`、`minecraft.version` 与 primary 加载器，输出 `projectID/fileID` 引用和 `overrides` 计数；安装时通过官方批量 API 解析文件，校验文件身份、大小、SHA-1 和下载地址。
 - MultiMC / Prism：读取根级 `mmc-pack.json` 与 `instance.cfg`，解析 `net.minecraft` 和加载器组件；当前只识别。
 - 完整实例 ZIP：剥离单层目录或 `.minecraft` / `minecraft` 根，识别 `mods/`、`config/`、`versions/`、`libraries/`、`assets/` 等布局；能从 `versions/<id>/<id>.json` 推断版本和常见加载器，推断失败时写入 `missing` 并降低置信度。
 
-识别阶段不会解压或执行包内文件；安装阶段只支持 Modrinth，只下载 client/both 文件并解压 `overrides` 与 `client-overrides`，不会执行包内程序。所有格式都会拒绝路径穿越、重复/大小写冲突路径、符号链接、Windows 保留设备名和明显的服务端目录。当前加载器运行时只实现了 NeoForge；Fabric、Quilt 和 Forge 仍会明确报未支持。
+识别阶段不会解压或执行包内文件；安装阶段会下载 client/both 文件并解压 overrides 或完整实例 ZIP 中的客户端文件，绝不执行包内程序。完整实例 ZIP 会跳过 `versions/`、`libraries/`、`assets/`、`logs/`、存档、`options.txt`、`servers.dat` 和启动器账号文件；未声明 Minecraft 版本，或包含 `mods/` 但无法识别加载器时会阻止安装。所有格式都会拒绝路径穿越、重复/大小写冲突路径、符号链接、Windows 保留设备名和明显的服务端目录。
+
+CurseForge 安装需要个人 API key。可以在“设置 → 整合包下载”中保存到 Windows 凭据管理器，也可以设置 `MOSSBRIDGE_CURSEFORGE_API_KEY`；项目不内置任何第三方 key。
 
 服务器同步探测会优先检查 Minecraft 端口的下一个端口（HTTPS，失败后回退 HTTP，如 `35383` → `35384`）以及 `/.well-known/mossbridge.json`。清单必须声明同一个 Minecraft 服务器地址；本地 mods、配置和资源包一致时显示“Mossbridge · 已同步”，有差异时显示“需更新”，可在界面内一键下载并校验。服务端发布工具见 [tools/server-cli](tools/server-cli/README.md)。
 
@@ -133,4 +135,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-按 `docs/spike-plan.md` 使用 Azure client ID 联调 S4 微软登录，再做 CurseForge / 完整 ZIP 导入和整合包导出。NeoForge 运行时已经接入，但 Forge、Fabric 与 Quilt 尚未实现。
+CurseForge、完整 ZIP、Forge、Fabric、Quilt、实例导出和安装回滚已完成。剩余阻塞项是 S4 微软登录的真实联调：需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft Services。

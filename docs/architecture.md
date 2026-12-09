@@ -1,7 +1,7 @@
 # Mossbridge 架构与 V1 范围
 
 - 状态：已接受，进入实现（2026-12-08）
-- 最后更新：2026-12-08
+- 最后更新：2026-12-09
 - 适用版本：V1（Windows）
 - 变更规则：关键决策变更时，同步更新本文档的“决策记录”，不要在实现中静默改变方向。
 - 产品名：Mossbridge
@@ -390,11 +390,11 @@ MultiMC/Prism 先做识别和友好提示，Reader 可以在后续版本补齐�
 S3 实现状态（2026-12-09）：
 
 - 已实现 Modrinth、CurseForge、MultiMC/Prism、完整实例 ZIP 四类识别。
-- CurseForge 只解析 `manifest.json`，输出 `projectID/fileID`；文件解析必须走后续 API 层，当前不进入安装。
+- CurseForge 解析 `manifest.json` 后，安装阶段通过官方批量 API 解析 `projectID/fileID`，校验项目类型、文件身份、大小、SHA-1 和下载 URL；需要运行时配置个人 API key。
 - MultiMC/Prism 解析 `mmc-pack.json` 与 `instance.cfg`，只读取 `name`，绝不执行 `instance.cfg` 中的任何命令字段。
 - 完整 ZIP 支持无包装、单层目录、`.minecraft/`、`minecraft/`；只接受唯一最佳游戏根，多个同分候选直接拒绝。
 - 识别到 `server.properties` + `eula.txt` 或 `world/` 时拒绝为客户端整合包。
-- 安装流水线仍只接受 Modrinth；其他格式在 UI 中禁用安装，后端也会再次拒绝。
+- 安装流水线支持 Modrinth、CurseForge 和元数据完整的完整实例 ZIP；MultiMC/Prism 仍只识别。完整 ZIP 缺少 Minecraft 版本，或包含 `mods/` 但无法识别加载器时，后端会在写入前拒绝。
 
 ## 8. 安装流水线
 
@@ -432,9 +432,11 @@ Created
 
 ### 8.3 事务与回滚
 
-- 所有写入先进入实例的 staging 目录。
-- 安装前把将被替换的文件移入 backup。
-- 成功后原子提交 staging，失败则回滚 backup。
+- 每个实例的写入使用 `.mossbridge-tx` 事务工作区；日志记录目标相对路径、是否存在和备份位置。
+- 覆盖型写入在安装前把原文件移入 backup；新文件失败时删除。
+- `launcher_profiles.json` 这类需要 installer 原地修改的文件使用保留式备份：先复制备份，文件留在原位，失败时用备份恢复。
+- 成功提交后清理事务目录；失败或进程中断时按日志逆序恢复。
+- 启动安装任务时先调用 `FileTransaction::recover()`，恢复上次中断的事务。
 - 每个实例一把写锁，避免并发安装/更新。
 - 下载缓存可以全局共享，但实例写入必须串行。
 
@@ -473,9 +475,12 @@ pub trait LoaderProvider {
 V1 实现：
 
 - Vanilla
-- 当前服务器实际使用的一个加载器
+- Fabric
+- Quilt
+- Forge
+- NeoForge
 
-第二个加载器只用于验证抽象，不在 V1 追求全版本矩阵。
+当前只验证 Minecraft `1.21.1` 的精确版本，不追求全版本矩阵。
 
 ### 9.2 各加载器注意事项
 
@@ -489,9 +494,9 @@ Forge/NeoForge 的约束：
 - installer 在受控游戏目录运行，不提升权限。
 - 捕获 stdout/stderr，失败时保留日志。
 - 校验生成的 version JSON、加载器 client jar 和运行库下载结果。
-- 失败保留日志并明确报错；事务回滚仍需补强，不能把半安装状态当成成功。
+- 失败保留日志并明确报错；版本目录与 `launcher_profiles.json` 已纳入事务回滚，共享 libraries 作为缓存保留。
 
-S5 实现补充：NeoForge 通过官方 installer 的 headless `--installClient` 安装，并在下载阶段校验 SHA-256。启动器只合并生成后的版本 JSON，不自行复刻 installer processors。Java installer 与 Rust HTTP 客户端共享代理探测；当前 Java 侧只传代理主机和端口，不传凭据。
+S5 实现补充：NeoForge 与 Forge 通过官方 installer 的 headless `--installClient` 安装，并在下载阶段校验安装器哈希。Fabric/Quilt 获取官方 meta profile 后复用 `prepare_local_version`。启动器只合并生成后的版本 JSON，不自行复刻 installer processors。Java installer 与 Rust HTTP 客户端共享代理探测；当前 Java 侧只传代理主机和端口，不传凭据。
 
 ### 9.3 启动窄腰
 
@@ -632,7 +637,8 @@ Forge installer 不属于普通包体，必须单独走受控安装流程。
 - 默认排除 User 文件：存档、截图、日志、账号信息、个人设置。
 - 需要包含存档/设置时，必须由用户明确勾选。
 - 导出前校验：无绝对路径、无重复路径、无敏感信息、无未授权再分发文件。
-- `.mrpack` 导出作为兼容能力，V1 可以先只做导入；CurseForge 导出暂不做。
+- `.mrpack` 导出已实现：当前将实例内容写入 `overrides/`、`files` 为空，生成可被本启动器重新识别和安装的包；导出目标不能位于实例目录内部。
+- CurseForge 导出暂不做。
 
 ## 13. 许可证与 clean-room
 
@@ -731,7 +737,7 @@ V1 完成时，以下场景必须走通：
 6. 启动器分发方式：GitHub Releases、对象存储、群文件。
 7. 是否需要便携模式作为默认。
 8. 最低 Windows 版本是否只支持 Windows 10/11。
-9. CurseForge 下载是否申请自有 API key。
+9. CurseForge 下载已确定使用用户自己的 API key；项目不内置共享 key，后续如需公开分发再评估申请组织 key。
 
 ## 18. 决策记录
 
@@ -752,6 +758,11 @@ V1 完成时，以下场景必须走通：
 | 2026-12-09 | NeoForge 使用官方 installer headless 安装 | 安装器校验 SHA-256；启动器负责版本继承合并与启动计划，不复制 Forge 安装器逻辑 |
 | 2026-12-09 | 系统代理自动探测 | Windows 读取 Internet Settings；Rust HTTP 与 Java installer 共用主机/端口，展示时忽略用户信息 |
 | 2026-12-09 | 微软登录使用标准设备码与 Windows Credential Manager | 不内置第三方 client ID；refresh token 安全存储，access token 不落盘，启动参数注入 `msa` 身份 |
+| 2026-12-09 | CurseForge 使用官方批量 API 与用户个人 API key | 不绕过官方 key 限制；key 存 Windows Credential Manager，支持环境变量覆盖 |
+| 2026-12-09 | 完整实例 ZIP 作为可安装格式 | 跳过运行库、资源、日志、存档和个人文件；版本或加载器不明确时阻止安装 |
+| 2026-12-09 | Fabric/Quilt 使用官方 meta profile | 先安装原版，再合并 loader profile 和 Maven 运行库；不自行复刻加载器逻辑 |
+| 2026-12-09 | 安装写入使用可恢复文件事务 | 事务日志落盘；覆盖前备份，失败逆序恢复；`launcher_profiles.json` 使用复制备份避免丢失用户配置 |
+| 2026-12-09 | 实例导出为 `.mrpack` | 文件写入 `overrides/`，默认排除存档和个人设置；导出包可被本启动器重新导入 |
 
 ## 19. 后续扩展（非 V1）
 

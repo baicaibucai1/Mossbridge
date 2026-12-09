@@ -203,11 +203,7 @@ fn prepare_version_json(
             continue;
         }
 
-        if let Some(artifact) = library
-            .get("downloads")
-            .and_then(|value| value.get("artifact"))
-        {
-            let path = download_artifact(client, paths, artifact)?;
+        if let Some(path) = download_library(client, paths, library)? {
             classpath.push(path);
         }
 
@@ -397,14 +393,158 @@ fn validate_version_id(version_id: &str) -> Result<()> {
 fn download_artifact(client: &Client, paths: &GamePaths, artifact: &Value) -> Result<PathBuf> {
     let path = required_str(artifact, "path")?;
     let destination = paths.libraries_dir().join(path);
+    let url = artifact
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let expected_sha1 = artifact.get("sha1").and_then(Value::as_str);
+    if url.is_empty() {
+        if !destination.is_file() {
+            bail!(
+                "运行库缺少下载地址，且本地文件不存在：{}",
+                destination.display()
+            );
+        }
+        if let Some(expected) = expected_sha1 {
+            let actual = http::sha1_file(&destination)?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                bail!(
+                    "运行库 SHA-1 不匹配：{}（期望 {}，实际 {}）",
+                    destination.display(),
+                    expected,
+                    actual
+                );
+            }
+        }
+        return Ok(destination);
+    }
     http::download_if_needed(
         client,
-        required_str(artifact, "url")?,
+        url,
         &destination,
-        artifact.get("sha1").and_then(Value::as_str),
+        expected_sha1,
         artifact.get("size").and_then(Value::as_u64),
     )?;
     Ok(destination)
+}
+
+fn download_library(
+    client: &Client,
+    paths: &GamePaths,
+    library: &Value,
+) -> Result<Option<PathBuf>> {
+    if let Some(artifact) = library
+        .get("downloads")
+        .and_then(|value| value.get("artifact"))
+    {
+        return download_artifact(client, paths, artifact).map(Some);
+    }
+
+    let Some(name) = library.get("name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(relative) = maven_relative_path(name)? else {
+        return Ok(None);
+    };
+    let base = library
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("https://libraries.minecraft.net/");
+    let url = reqwest::Url::parse(base).with_context(|| format!("无效的 Maven 地址：{base}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("Maven 地址必须是 HTTP(S)：{base}");
+    }
+    let artifact_url = format!("{}/{}", base.trim_end_matches('/'), relative);
+    let destination = paths.libraries_dir().join(&relative);
+    let sha1 = match library.get("sha1").and_then(Value::as_str) {
+        Some(value) => validate_checksum(value, 40, "library SHA-1")?,
+        None => fetch_maven_sha1(client, &artifact_url)?,
+    };
+    http::download_if_needed(
+        client,
+        &artifact_url,
+        &destination,
+        Some(&sha1),
+        library.get("size").and_then(Value::as_u64),
+    )?;
+    Ok(Some(destination))
+}
+
+fn fetch_maven_sha1(client: &Client, artifact_url: &str) -> Result<String> {
+    let url = format!("{artifact_url}.sha1");
+    let response = client
+        .get(&url)
+        .send()
+        .with_context(|| format!("GET {url}"))?
+        .error_for_status()
+        .with_context(|| format!("Maven 校验文件不可用：{url}"))?;
+    let text = response.text().context("读取 Maven SHA-1 失败")?;
+    let value = text
+        .split_whitespace()
+        .next()
+        .context("Maven SHA-1 文件为空")?;
+    validate_checksum(value, 40, "Maven SHA-1")
+}
+
+fn validate_checksum(value: &str, length: usize, label: &str) -> Result<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.len() != length || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("{label} 格式无效");
+    }
+    Ok(value)
+}
+
+fn maven_relative_path(name: &str) -> Result<Option<String>> {
+    let (coordinates, extension) = match name.split_once('@') {
+        Some((coordinates, extension)) => (coordinates, extension),
+        None => (name, "jar"),
+    };
+    let parts = coordinates.split(':').collect::<Vec<_>>();
+    if !(3..=4).contains(&parts.len()) {
+        return Ok(None);
+    }
+    let group = parts[0];
+    let artifact = parts[1];
+    let version = parts[2];
+    let classifier = parts.get(3).copied();
+    for (value, label) in [
+        (group, "Maven group"),
+        (artifact, "Maven artifact"),
+        (version, "Maven version"),
+        (extension, "Maven extension"),
+    ] {
+        validate_maven_component(value, label)?;
+    }
+    if let Some(classifier) = classifier {
+        validate_maven_component(classifier, "Maven classifier")?;
+    }
+    for part in group.split('.') {
+        validate_maven_component(part, "Maven group segment")?;
+    }
+    let group_path = group.replace('.', "/");
+    let mut file = format!("{artifact}-{version}");
+    if let Some(classifier) = classifier {
+        file.push('-');
+        file.push_str(classifier);
+    }
+    file.push('.');
+    file.push_str(extension);
+    Ok(Some(format!("{group_path}/{artifact}/{version}/{file}")))
+}
+
+fn validate_maven_component(value: &str, label: &str) -> Result<()> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.len() > 128
+        || value
+            .bytes()
+            .any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'.' | b'-' | b'_' | b'+'))
+    {
+        bail!("{label} 格式无效：{value}");
+    }
+    Ok(())
 }
 
 fn download_assets(client: &Client, paths: &GamePaths, index: &Value) -> Result<()> {
@@ -545,7 +685,7 @@ fn required_str<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_version_json, validate_version_id};
+    use super::{maven_relative_path, merge_version_json, validate_version_id};
     use serde_json::json;
 
     #[test]
@@ -602,5 +742,23 @@ mod tests {
         assert!(validate_version_id("../outside").is_err());
         assert!(validate_version_id("a/b").is_err());
         assert!(validate_version_id("").is_err());
+    }
+
+    #[test]
+    fn resolves_fabric_and_quilt_maven_coordinates() {
+        assert_eq!(
+            maven_relative_path("net.fabricmc:fabric-loader:0.16.14").unwrap(),
+            Some("net/fabricmc/fabric-loader/0.16.14/fabric-loader-0.16.14.jar".to_string())
+        );
+        assert_eq!(
+            maven_relative_path("org.quiltmc:quilt-loader:0.30.2").unwrap(),
+            Some("org/quiltmc/quilt-loader/0.30.2/quilt-loader-0.30.2.jar".to_string())
+        );
+        assert_eq!(
+            maven_relative_path("net.fabricmc:fabric-loader:0.16.14:src@zip").unwrap(),
+            Some("net/fabricmc/fabric-loader/0.16.14/fabric-loader-0.16.14-src.zip".to_string())
+        );
+        assert_eq!(maven_relative_path("missing-parts").unwrap(), None);
+        assert!(maven_relative_path("net.fabricmc:fabric-loader:../bad").is_err());
     }
 }

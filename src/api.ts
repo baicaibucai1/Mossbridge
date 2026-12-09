@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 declare global {
   interface Window {
@@ -21,6 +21,7 @@ export interface LauncherStatus {
   javaRequiredMajor: number;
   javaInstallSupported: boolean;
   gameVersion: string;
+  curseforgeKeyConfigured: boolean;
 }
 
 export interface JavaInstallResult {
@@ -189,6 +190,21 @@ export interface PackCatalog {
   packs: PackCatalogEntry[];
 }
 
+export interface CurseForgeKeyStatus {
+  configured: boolean;
+}
+
+export interface PackExportReport {
+  fileCount: number;
+  bytes: number;
+  path: string;
+}
+
+export interface ExportInstanceRequest {
+  destination: string;
+  includeUserFiles: boolean;
+}
+
 export interface ServerPackDownload {
   path: string;
   inspection: PackInspection;
@@ -250,6 +266,7 @@ const demoStatus: LauncherStatus = {
   javaRequiredMajor: 21,
   javaInstallSupported: false,
   gameVersion: "1.21.1",
+  curseforgeKeyConfigured: false,
 };
 
 const demoInstances: InstanceList = {
@@ -332,6 +349,32 @@ export async function getInstances(): Promise<InstanceList> {
   return invoke<InstanceList>("get_instances");
 }
 
+export async function getCurseForgeKeyStatus(): Promise<CurseForgeKeyStatus> {
+  if (!isTauriRuntime()) {
+    return { configured: false };
+  }
+
+  return invoke<CurseForgeKeyStatus>("get_curseforge_key_status");
+}
+
+export async function setCurseForgeApiKey(
+  key: string,
+): Promise<CurseForgeKeyStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("CurseForge API key 需要在桌面应用中保存");
+  }
+
+  return invoke<CurseForgeKeyStatus>("set_curseforge_api_key", { key });
+}
+
+export async function clearCurseForgeApiKey(): Promise<CurseForgeKeyStatus> {
+  if (!isTauriRuntime()) {
+    return { configured: false };
+  }
+
+  return invoke<CurseForgeKeyStatus>("clear_curseforge_api_key");
+}
+
 export async function switchInstance(id: string): Promise<GameInstance> {
   if (!isTauriRuntime()) {
     throw new Error("切换实例需要在桌面应用中使用");
@@ -391,12 +434,43 @@ export async function choosePackFile(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+export async function choosePackDestination(
+  defaultName: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("整合包导出需要在桌面应用中使用");
+  }
+
+  const selected = await save({
+    title: "导出整合包",
+    defaultPath: defaultName,
+    filters: [
+      {
+        name: "Modrinth 整合包 (.mrpack)",
+        extensions: ["mrpack"],
+      },
+    ],
+  });
+
+  return typeof selected === "string" ? selected : null;
+}
+
 export async function inspectPack(path: string): Promise<PackInspection> {
   if (!isTauriRuntime()) {
     throw new Error("整合包识别需要在桌面应用中使用");
   }
 
   return invoke<PackInspection>("inspect_pack_file", { path });
+}
+
+export async function exportInstancePack(
+  request: ExportInstanceRequest,
+): Promise<PackExportReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("整合包导出需要在桌面应用中使用");
+  }
+
+  return invoke<PackExportReport>("export_instance_pack", { request });
 }
 
 export async function listServerPacks(

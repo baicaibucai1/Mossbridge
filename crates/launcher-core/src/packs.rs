@@ -1,4 +1,6 @@
+use crate::curseforge;
 use crate::http;
+use crate::transaction::FileTransaction;
 use anyhow::{Context, Result, bail};
 pub use mossbridge_protocol::{LoaderKind, LoaderRef};
 use mossbridge_protocol::{MAX_CLIENT_FILE_BYTES, MAX_CLIENT_TOTAL_BYTES, validate_relative_path};
@@ -9,7 +11,9 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use zip::ZipArchive;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const MODRINTH_INDEX: &str = "modrinth.index.json";
 const CURSEFORGE_MANIFEST: &str = "manifest.json";
@@ -156,11 +160,33 @@ pub struct PackInstallReport {
     pub override_files: usize,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PackInstallOptions {
+    pub curseforge_api_key: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PackInstallProgress<'a> {
     pub current: usize,
     pub total: usize,
     pub path: &'a str,
+}
+
+#[derive(Clone, Debug)]
+pub struct PackExportOptions {
+    pub name: String,
+    pub version: String,
+    pub game_version: String,
+    pub loader: Option<LoaderRef>,
+    pub include_user_files: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackExportReport {
+    pub file_count: usize,
+    pub bytes: u64,
+    pub path: String,
 }
 
 #[derive(Debug)]
@@ -175,6 +201,16 @@ struct InstallableOverride {
     archive_name: String,
     relative_path: String,
     size: u64,
+}
+
+#[derive(Debug)]
+struct InstallFile {
+    relative_path: String,
+    size: u64,
+    sha1: Option<String>,
+    sha512: Option<String>,
+    download_url: String,
+    curseforge_protected: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -689,10 +725,8 @@ fn parse_curseforge_pack(
         manifest.version.trim().to_string()
     };
 
-    warnings.push(
-        "CurseForge 清单只提供 projectID/fileID，文件解析与下载尚未接入，当前仅支持识别"
-            .to_string(),
-    );
+    warnings
+        .push("CurseForge 文件引用将在安装时通过官方 API 解析，需要配置个人 API key".to_string());
 
     let mut evidence = vec![
         format!("发现 {}", location.path),
@@ -916,7 +950,12 @@ fn parse_complete_zip(
     if loader.is_none() && !vanilla_confirmed {
         missing.push("loader".to_string());
     }
-    warnings.push("完整实例 ZIP 当前仅支持识别，尚未接入导入流程".to_string());
+    if game_version.is_some() {
+        warnings.push(
+            "完整实例 ZIP 将导入客户端内容；共享 versions/libraries/assets 由启动器重新准备"
+                .to_string(),
+        );
+    }
 
     let mut evidence = vec![
         format!("发现完整游戏目录特征：{}", layout.markers.join(", ")),
@@ -2079,67 +2118,199 @@ fn strip_case_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     Some(&value[prefix.len()..])
 }
 
-pub fn install_pack<F>(
+pub fn install_pack<F>(pack_path: &Path, game_root: &Path, progress: F) -> Result<PackInstallReport>
+where
+    F: FnMut(PackInstallProgress<'_>),
+{
+    install_pack_with_options(
+        pack_path,
+        game_root,
+        &PackInstallOptions::default(),
+        progress,
+    )
+}
+
+pub fn install_pack_with_options<F>(
     pack_path: &Path,
     game_root: &Path,
+    options: &PackInstallOptions,
     mut progress: F,
 ) -> Result<PackInstallReport>
 where
     F: FnMut(PackInstallProgress<'_>),
 {
     let descriptor = inspect_pack(pack_path)?;
-    if descriptor.format != PackFormat::Modrinth {
-        bail!(
-            "当前版本仅支持安装 Modrinth .mrpack，{} 仅支持识别",
-            descriptor.format.label()
-        );
+    if descriptor.game_version.is_none() {
+        bail!("整合包未声明 Minecraft 版本，无法安全安装");
+    }
+    match descriptor.format {
+        PackFormat::CompleteZip => {
+            let contains_mods = descriptor
+                .content
+                .iter()
+                .any(|content| content.path.eq_ignore_ascii_case("mods"));
+            if descriptor.loader.is_none() && contains_mods {
+                bail!("完整实例 ZIP 包含 mods，但无法确定加载器版本，已阻止安装");
+            }
+        }
+        PackFormat::MultiMc => {
+            bail!("MultiMC / Prism 实例暂不支持安装，当前仅支持识别")
+        }
+        PackFormat::Modrinth | PackFormat::CurseForge => {}
     }
     fs::create_dir_all(game_root)
         .with_context(|| format!("创建游戏目录 {} 失败", game_root.display()))?;
-    let game_root = fs::canonicalize(game_root)
+    let game_root = dunce::canonicalize(game_root)
         .with_context(|| format!("解析游戏目录 {} 失败", game_root.display()))?;
-    let overrides = scan_installable_overrides(pack_path)?;
-    let client_files = descriptor
-        .files
-        .iter()
-        .filter(|file| matches!(file.side, FileSide::Client | FileSide::Both))
-        .collect::<Vec<_>>();
-    validate_install_plan(&client_files, &overrides)?;
-    let total = client_files.len() + overrides.len();
+    let recovered = FileTransaction::recover(&game_root).context("恢复上次中断的整合包安装失败")?;
+    if recovered > 0 {
+        eprintln!("已恢复 {recovered} 个中断的整合包安装事务");
+    }
+
     let client = http::client()?;
+    let files;
+    let overrides;
+    let curseforge_api_key: Option<String>;
+    match descriptor.format {
+        PackFormat::Modrinth => {
+            curseforge_api_key = None;
+            overrides = scan_modrinth_overrides(pack_path)?;
+            files =
+                descriptor
+                    .files
+                    .iter()
+                    .filter(|file| matches!(file.side, FileSide::Client | FileSide::Both))
+                    .map(|file| {
+                        Ok(InstallFile {
+                            relative_path: file.path.clone(),
+                            size: file.size,
+                            sha1: file.sha1.clone(),
+                            sha512: file.sha512.clone(),
+                            download_url: file.downloads.first().cloned().with_context(|| {
+                                format!("整合包文件 {} 没有下载地址", file.path)
+                            })?,
+                            curseforge_protected: false,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+        }
+        PackFormat::CurseForge => {
+            let api_key = match options.curseforge_api_key.as_deref() {
+                Some(value) if !value.trim().is_empty() => value.to_string(),
+                _ => crate::configured_curseforge_api_key()
+                    .context("读取 CurseForge API key 失败")?
+                    .context(
+                        "尚未配置 CurseForge API key。请在设置中保存，或设置 MOSSBRIDGE_CURSEFORGE_API_KEY",
+                    )?,
+            };
+            curseforge_api_key = Some(api_key.clone());
+            let resolved = curseforge::resolve_packages(
+                &client,
+                &descriptor.packages,
+                &api_key,
+                |_, _, _, _| {},
+            )?;
+            files = resolved
+                .into_iter()
+                .map(|file| InstallFile {
+                    relative_path: file.relative_path,
+                    size: file.size,
+                    sha1: Some(file.sha1),
+                    sha512: None,
+                    download_url: file.download_url,
+                    curseforge_protected: file.requires_api_key,
+                })
+                .collect::<Vec<_>>();
+            overrides = scan_curseforge_overrides(pack_path)?;
+        }
+        PackFormat::CompleteZip => {
+            let embedded = scan_complete_zip_install_entries(pack_path)?;
+            if embedded.is_empty() {
+                bail!("完整实例 ZIP 中没有可导入的客户端文件");
+            }
+            validate_install_paths(&[], &embedded)?;
+            let mut transaction = FileTransaction::new(&game_root, "complete-zip")?;
+            let archive_file = File::open(pack_path)
+                .with_context(|| format!("无法打开整合包 {}", pack_path.display()))?;
+            let mut archive = ZipArchive::new(archive_file)
+                .with_context(|| format!("无法读取 ZIP 结构 {}", pack_path.display()))?;
+            let total = embedded.len();
+            let mut report = PackInstallReport::default();
+            for (index, item) in embedded.iter().enumerate() {
+                progress(PackInstallProgress {
+                    current: index + 1,
+                    total,
+                    path: &item.relative_path,
+                });
+                let entry = archive
+                    .by_name(&item.archive_name)
+                    .with_context(|| format!("读取完整实例条目 {} 失败", item.archive_name))?;
+                let destination = safe_destination(&game_root, &item.relative_path)?;
+                transaction.prepare_path(&destination)?;
+                write_override_atomic(entry, &destination, item.size)?;
+                report.override_files += 1;
+            }
+            transaction.commit()?;
+            return Ok(report);
+        }
+        PackFormat::MultiMc => unreachable!("MultiMC installation is blocked above"),
+    }
+
+    validate_install_paths(&files, &overrides)?;
+    let mut transaction = FileTransaction::new(&game_root, "pack-install")?;
+    let total = files.len() + overrides.len();
     let mut report = PackInstallReport::default();
     let mut current = 0_usize;
 
-    for file in client_files {
+    for file in &files {
         current += 1;
         progress(PackInstallProgress {
             current,
             total,
-            path: &file.path,
+            path: &file.relative_path,
         });
-        let destination = safe_destination(&game_root, &file.path)?;
-        let download_url = file
-            .downloads
-            .first()
-            .with_context(|| format!("整合包文件 {} 没有下载地址", file.path))?;
+        let destination = safe_destination(&game_root, &file.relative_path)?;
+        if existing_file_matches(&destination, file)? {
+            report.skipped_files += 1;
+            continue;
+        }
+        transaction.prepare_path(&destination)?;
         let changed = if let Some(sha512) = file.sha512.as_deref() {
             http::download_if_needed_sha512(
                 &client,
-                download_url,
+                &file.download_url,
                 &destination,
                 Some(sha512),
                 Some(file.size),
             )?
         } else if let Some(sha1) = file.sha1.as_deref() {
-            http::download_if_needed(
-                &client,
-                download_url,
-                &destination,
-                Some(sha1),
-                Some(file.size),
-            )?
+            if file.curseforge_protected {
+                let api_key = curseforge_api_key
+                    .as_deref()
+                    .context("CurseForge 下载凭据已丢失")?;
+                http::download_if_needed_sha1_with_header(
+                    &client,
+                    &file.download_url,
+                    &destination,
+                    "x-api-key",
+                    api_key,
+                    Some(sha1),
+                    Some(file.size),
+                )?
+            } else {
+                http::download_if_needed(
+                    &client,
+                    &file.download_url,
+                    &destination,
+                    Some(sha1),
+                    Some(file.size),
+                )?
+            }
         } else {
-            bail!("整合包文件 {} 缺少 SHA-1/SHA-512 校验值", file.path);
+            bail!(
+                "整合包文件 {} 缺少 SHA-1/SHA-512 校验值",
+                file.relative_path
+            );
         };
         if changed {
             report.installed_files += 1;
@@ -2170,16 +2341,18 @@ where
                     format!("读取 overrides 条目 {} 失败", override_entry.archive_name)
                 })?;
             let destination = safe_destination(&game_root, &override_entry.relative_path)?;
+            transaction.prepare_path(&destination)?;
             write_override_atomic(entry, &destination, override_entry.size)?;
             report.override_files += 1;
         }
     }
 
+    transaction.commit()?;
     Ok(report)
 }
 
-fn validate_install_plan(
-    client_files: &[&PackFile],
+fn validate_install_paths(
+    client_files: &[InstallFile],
     overrides: &[InstallableOverride],
 ) -> Result<()> {
     let mut total_bytes = 0_u64;
@@ -2187,12 +2360,15 @@ fn validate_install_plan(
 
     for file in client_files {
         if file.sha1.is_none() && file.sha512.is_none() {
-            bail!("整合包文件 {} 缺少 SHA-1/SHA-512 校验值", file.path);
+            bail!(
+                "整合包文件 {} 缺少 SHA-1/SHA-512 校验值",
+                file.relative_path
+            );
         }
         if file.size > MAX_CLIENT_FILE_BYTES {
             bail!(
                 "整合包文件 {} 超过单文件大小上限：{} 字节",
-                file.path,
+                file.relative_path,
                 file.size
             );
         }
@@ -2202,7 +2378,10 @@ fn validate_install_plan(
         if total_bytes > MAX_CLIENT_TOTAL_BYTES {
             bail!("整合包客户端文件总大小超过安装上限");
         }
-        paths.insert(file.path.to_lowercase());
+        validate_relative_path(&file.relative_path, "整合包文件路径", false)?;
+        if !paths.insert(file.relative_path.to_lowercase()) {
+            bail!("整合包文件路径重复：{}", file.relative_path);
+        }
     }
 
     for entry in overrides {
@@ -2219,7 +2398,10 @@ fn validate_install_plan(
         if total_bytes > MAX_CLIENT_TOTAL_BYTES {
             bail!("整合包安装总大小超过上限");
         }
-        paths.insert(entry.relative_path.to_lowercase());
+        validate_relative_path(&entry.relative_path, "overrides 路径", false)?;
+        if !paths.insert(entry.relative_path.to_lowercase()) {
+            bail!("整合包安装路径重复：{}", entry.relative_path);
+        }
     }
 
     for path in &paths {
@@ -2233,7 +2415,7 @@ fn validate_install_plan(
     Ok(())
 }
 
-fn scan_installable_overrides(pack_path: &Path) -> Result<Vec<InstallableOverride>> {
+fn scan_modrinth_overrides(pack_path: &Path) -> Result<Vec<InstallableOverride>> {
     preflight_archive(pack_path)?;
     let file =
         File::open(pack_path).with_context(|| format!("无法打开整合包 {}", pack_path.display()))?;
@@ -2242,7 +2424,30 @@ fn scan_installable_overrides(pack_path: &Path) -> Result<Vec<InstallableOverrid
     let entries = scan_archive_entries(&mut archive)?;
     let manifest = single_rooted_manifest(&entries, MODRINTH_INDEX)?
         .context("未找到 modrinth.index.json，这不是可安装的 Modrinth .mrpack")?;
-    let root_prefix = manifest.root;
+    scan_override_directories(&entries, &manifest.root, &["overrides", "client-overrides"])
+}
+
+fn scan_curseforge_overrides(pack_path: &Path) -> Result<Vec<InstallableOverride>> {
+    preflight_archive(pack_path)?;
+    let file =
+        File::open(pack_path).with_context(|| format!("无法打开整合包 {}", pack_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .with_context(|| format!("无法读取 ZIP 结构 {}", pack_path.display()))?;
+    let entries = scan_archive_entries(&mut archive)?;
+    let (location, manifest) = load_curseforge_manifests(&mut archive, &entries)?
+        .into_iter()
+        .next()
+        .context("未找到 CurseForge manifest.json")?;
+    let override_dir = manifest.overrides.as_deref().unwrap_or("overrides").trim();
+    validate_relative_path(override_dir, "CurseForge overrides 目录", false)?;
+    scan_override_directories(&entries, &location.root, &[override_dir])
+}
+
+fn scan_override_directories(
+    entries: &[ArchiveEntry],
+    root_prefix: &str,
+    directories: &[&str],
+) -> Result<Vec<InstallableOverride>> {
     let mut seen = HashSet::new();
     let mut overrides = Vec::new();
 
@@ -2250,7 +2455,7 @@ fn scan_installable_overrides(pack_path: &Path) -> Result<Vec<InstallableOverrid
         .iter()
         .filter(|entry| !entry.is_dir && !is_archive_junk(&entry.name))
     {
-        for directory in ["overrides", "client-overrides"] {
+        for directory in directories {
             let prefix = if root_prefix.is_empty() {
                 format!("{directory}/")
             } else {
@@ -2277,6 +2482,360 @@ fn scan_installable_overrides(pack_path: &Path) -> Result<Vec<InstallableOverrid
     }
 
     Ok(overrides)
+}
+
+fn scan_complete_zip_install_entries(pack_path: &Path) -> Result<Vec<InstallableOverride>> {
+    preflight_archive(pack_path)?;
+    let file =
+        File::open(pack_path).with_context(|| format!("无法打开整合包 {}", pack_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .with_context(|| format!("无法读取 ZIP 结构 {}", pack_path.display()))?;
+    let entries = scan_archive_entries(&mut archive)?;
+    let index = ArchiveIndex::new(&entries);
+    if looks_like_server_directory(&index, "") {
+        bail!("这是 Minecraft 服务端目录，不是客户端整合包");
+    }
+    let layout = detect_layout(&index)?.context("无法确定完整实例 ZIP 的游戏根目录")?;
+    if looks_like_server_directory(&index, &layout.root) {
+        bail!("这是 Minecraft 服务端目录，不是客户端整合包");
+    }
+
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| !entry.is_dir && !is_archive_junk(&entry.name))
+    {
+        let Some(relative) = strip_layout_root(&entry.name, &layout.root) else {
+            continue;
+        };
+        if relative.is_empty() || should_skip_complete_zip_path(relative) {
+            continue;
+        }
+        validate_relative_path(relative, "完整实例 ZIP 文件路径", false)?;
+        if !seen.insert(relative.to_lowercase()) {
+            bail!("完整实例 ZIP 包含重复或大小写冲突路径：{relative}");
+        }
+        result.push(InstallableOverride {
+            archive_name: entry.name.clone(),
+            relative_path: relative.to_string(),
+            size: entry.size,
+        });
+    }
+    Ok(result)
+}
+
+fn should_skip_complete_zip_path(relative: &str) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    let first = lower.split('/').next().unwrap_or_default();
+    if matches!(
+        first,
+        "versions"
+            | "libraries"
+            | "assets"
+            | "logs"
+            | "crash-reports"
+            | "screenshots"
+            | "saves"
+            | "downloads"
+            | "server-resource-packs"
+            | ".mossbridge"
+            | ".mossbridge-tx"
+    ) {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "options.txt"
+            | "servers.dat"
+            | "launcher_profiles.json"
+            | "launcher_accounts.json"
+            | "launcher_accounts_microsoft_store.json"
+            | "realms_persistence.json"
+            | "usercache.json"
+            | "quickplay.log"
+            | "quickplay.log.gz"
+    )
+}
+
+fn existing_file_matches(path: &Path, file: &InstallFile) -> Result<bool> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("读取现有文件 {} 失败", path.display()));
+        }
+    };
+    if !metadata.is_file() || metadata.len() != file.size {
+        return Ok(false);
+    }
+    if let Some(expected) = file.sha512.as_deref() {
+        return http::sha512_file(path).map(|actual| actual.eq_ignore_ascii_case(expected));
+    }
+    if let Some(expected) = file.sha1.as_deref() {
+        return http::sha1_file(path).map(|actual| actual.eq_ignore_ascii_case(expected));
+    }
+    Ok(false)
+}
+
+pub fn export_instance_mrpack<F>(
+    game_root: &Path,
+    destination: &Path,
+    options: &PackExportOptions,
+    mut progress: F,
+) -> Result<PackExportReport>
+where
+    F: FnMut(PackInstallProgress<'_>),
+{
+    let name = options.name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        bail!("整合包名称无效");
+    }
+    let version = options.version.trim();
+    if version.is_empty() || version.len() > 64 || version.chars().any(char::is_control) {
+        bail!("整合包版本无效");
+    }
+    validate_relative_path(&options.game_version, "Minecraft 版本", false)?;
+
+    let root = dunce::canonicalize(game_root)
+        .with_context(|| format!("解析实例目录 {} 失败", game_root.display()))?;
+    let destination = if destination
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("mrpack"))
+    {
+        destination.to_path_buf()
+    } else {
+        destination.with_extension("mrpack")
+    };
+    let destination_parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(destination_parent)
+        .with_context(|| format!("创建导出目录 {} 失败", destination_parent.display()))?;
+    let destination_name = destination
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("导出文件名无效")?;
+    let destination_absolute = dunce::canonicalize(destination_parent)?.join(destination_name);
+    if destination_absolute.starts_with(&root) {
+        bail!("不能把整合包导出到实例目录内部");
+    }
+
+    let files = collect_export_files(&root, options.include_user_files)?;
+    if files.len() > MAX_PACK_FILES {
+        bail!("导出文件数量超过上限 {}", MAX_PACK_FILES);
+    }
+    let total_bytes = files.iter().try_fold(0_u64, |total, file| {
+        let next = total.checked_add(file.size).context("导出文件总大小溢出")?;
+        if next > MAX_CLIENT_TOTAL_BYTES {
+            bail!("导出文件总大小超过上限");
+        }
+        Ok::<_, anyhow::Error>(next)
+    })?;
+
+    let mut dependencies = serde_json::Map::new();
+    dependencies.insert(
+        "minecraft".to_string(),
+        Value::String(options.game_version.trim().to_string()),
+    );
+    if let Some(loader) = &options.loader {
+        let key = match loader.kind {
+            LoaderKind::Vanilla => None,
+            LoaderKind::Fabric => Some("fabric-loader"),
+            LoaderKind::Quilt => Some("quilt-loader"),
+            LoaderKind::Forge => Some("forge"),
+            LoaderKind::NeoForge => Some("neoforge"),
+        };
+        if let Some(key) = key {
+            dependencies.insert(key.to_string(), Value::String(loader.version.clone()));
+        }
+    }
+    let manifest = serde_json::json!({
+        "formatVersion": 1,
+        "game": "minecraft",
+        "versionId": version,
+        "name": name,
+        "files": [],
+        "dependencies": dependencies
+    });
+
+    let temporary = destination_absolute.with_extension(format!(
+        "mrpack.tmp-{}-{}",
+        std::process::id(),
+        unix_nanos()
+    ));
+    let result = (|| -> Result<PackExportReport> {
+        let file = File::create(&temporary)
+            .with_context(|| format!("创建临时整合包 {} 失败", temporary.display()))?;
+        let mut writer = ZipWriter::new(file);
+        let zip_options =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer
+            .start_file(MODRINTH_INDEX, zip_options)
+            .context("创建 Modrinth 清单条目失败")?;
+        writer
+            .write_all(&serde_json::to_vec_pretty(&manifest)?)
+            .context("写入 Modrinth 清单失败")?;
+        writer.write_all(b"\n")?;
+
+        for (index, entry) in files.iter().enumerate() {
+            progress(PackInstallProgress {
+                current: index + 1,
+                total: files.len(),
+                path: &entry.relative_path,
+            });
+            let archive_path = format!("overrides/{}", entry.relative_path);
+            writer
+                .start_file(archive_path, zip_options)
+                .with_context(|| format!("创建导出条目 {} 失败", entry.relative_path))?;
+            let mut source = File::open(&entry.absolute_path)
+                .with_context(|| format!("打开 {} 失败", entry.absolute_path.display()))?;
+            let copied = std::io::copy(&mut source, &mut writer)
+                .with_context(|| format!("写入导出条目 {} 失败", entry.relative_path))?;
+            if copied != entry.size {
+                bail!(
+                    "导出文件 {} 大小发生变化：期望 {}，实际 {copied}",
+                    entry.relative_path,
+                    entry.size
+                );
+            }
+        }
+
+        let file = writer.finish().context("完成整合包导出失败")?;
+        file.sync_all().context("同步导出整合包失败")?;
+        if temporary.exists() {
+            if destination_absolute.exists() {
+                fs::remove_file(&destination_absolute).with_context(|| {
+                    format!("替换整合包 {} 失败", destination_absolute.display())
+                })?;
+            }
+            fs::rename(&temporary, &destination_absolute)
+                .with_context(|| format!("保存整合包到 {} 失败", destination_absolute.display()))?;
+        }
+
+        Ok(PackExportReport {
+            file_count: files.len(),
+            bytes: total_bytes,
+            path: destination_absolute.to_string_lossy().into_owned(),
+        })
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[derive(Debug)]
+struct ExportFile {
+    absolute_path: PathBuf,
+    relative_path: String,
+    size: u64,
+}
+
+fn collect_export_files(root: &Path, include_user_files: bool) -> Result<Vec<ExportFile>> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let mut entries = fs::read_dir(&directory)
+            .with_context(|| format!("读取导出目录 {} 失败", directory.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("读取导出目录 {} 失败", directory.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)
+                .with_context(|| format!("读取导出条目 {} 失败", path.display()))?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .with_context(|| format!("导出路径 {} 不在实例目录内", path.display()))?;
+            let relative = relative
+                .components()
+                .map(|component| match component {
+                    std::path::Component::Normal(value) => value
+                        .to_str()
+                        .map(str::to_string)
+                        .with_context(|| format!("导出路径不是有效 Unicode：{}", path.display())),
+                    _ => bail!("导出路径不安全：{}", path.display()),
+                })
+                .collect::<Result<Vec<_>>>()?
+                .join("/");
+            if should_skip_export_path(&relative, include_user_files) {
+                continue;
+            }
+            if metadata.is_dir() {
+                stack.push(path);
+            } else if metadata.is_file() {
+                if metadata.len() > MAX_CLIENT_FILE_BYTES {
+                    bail!("导出文件 {relative} 超过单文件大小上限");
+                }
+                validate_relative_path(&relative, "导出文件路径", false)?;
+                files.push(ExportFile {
+                    absolute_path: path,
+                    relative_path: relative,
+                    size: metadata.len(),
+                });
+            }
+        }
+    }
+    files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    Ok(files)
+}
+
+fn should_skip_export_path(relative: &str, include_user_files: bool) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    let first = lower.split('/').next().unwrap_or_default();
+    if matches!(
+        first,
+        "versions"
+            | "libraries"
+            | "assets"
+            | "logs"
+            | "crash-reports"
+            | "screenshots"
+            | "downloads"
+            | "server-resource-packs"
+            | ".mossbridge"
+            | ".mossbridge-tx"
+            | ".git"
+            | "node_modules"
+    ) {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "launcher_profiles.json"
+            | "launcher_accounts.json"
+            | "launcher_accounts_microsoft_store.json"
+            | "realms_persistence.json"
+            | "usercache.json"
+            | "quickplay.log"
+            | "quickplay.log.gz"
+    ) {
+        return true;
+    }
+    if !include_user_files
+        && (first == "saves"
+            || matches!(
+                lower.as_str(),
+                "options.txt" | "servers.dat" | "servers.dat_old"
+            ))
+    {
+        return true;
+    }
+    false
+}
+
+fn unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default()
 }
 
 fn safe_destination(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -2953,27 +3512,128 @@ mod tests {
     }
 
     #[test]
-    fn rejects_installing_non_modrinth_packs() {
-        let path = temporary_pack("install-curseforge");
-        let game_root = temporary_game_root("install-curseforge");
-        let manifest = serde_json::to_string(&curseforge_manifest()).expect("serialize manifest");
+    fn rejects_installing_multimc_packs() {
+        let path = temporary_pack("install-multimc");
+        let game_root = temporary_game_root("install-multimc");
+        let pack = serde_json::to_string(&json!({
+            "formatVersion": 1,
+            "components": [
+                {"uid": "net.minecraft", "version": "1.21.1", "important": true},
+                {"uid": "net.neoforged", "version": "21.1.268", "important": true}
+            ]
+        }))
+        .expect("serialize mmc pack");
         write_archive(
             &path,
             &[
-                ("manifest.json", manifest.as_bytes()),
-                ("overrides/config/example.toml", b"enabled = true"),
+                ("Instance/mmc-pack.json", pack.as_bytes()),
+                ("Instance/minecraft/mods/example.jar", b"mod"),
             ],
         );
 
-        let error = install_pack(&path, &game_root, |_| {}).expect_err("reject non-Modrinth");
+        let error = install_pack(&path, &game_root, |_| {}).expect_err("reject MultiMC");
 
-        assert!(format!("{error:#}").contains("仅支持安装 Modrinth"));
-        assert!(!game_root.join("config/example.toml").exists());
+        assert!(format!("{error:#}").contains("MultiMC"));
 
         fs::remove_file(path).expect("remove test pack");
         if game_root.exists() {
             fs::remove_dir_all(game_root).expect("remove game root");
         }
+    }
+
+    #[test]
+    fn installs_complete_zip_without_runtime_or_personal_files() {
+        let path = temporary_pack("install-complete-zip");
+        let game_root = temporary_game_root("install-complete-zip");
+        let profile = serde_json::to_string(&json!({
+            "id": "1.21.1-neoforge-21.1.268",
+            "inheritsFrom": "1.21.1",
+            "type": "release",
+            "libraries": [{"name": "net.neoforged:neoforge:21.1.268"}]
+        }))
+        .expect("serialize profile");
+        write_archive(
+            &path,
+            &[
+                (
+                    "Pack/.minecraft/versions/1.21.1-neoforge-21.1.268/1.21.1-neoforge-21.1.268.json",
+                    profile.as_bytes(),
+                ),
+                ("Pack/.minecraft/mods/example.jar", b"mod"),
+                ("Pack/.minecraft/config/example.toml", b"enabled = true"),
+                ("Pack/.minecraft/saves/world/level.dat", b"world"),
+                ("Pack/.minecraft/logs/latest.log", b"log"),
+                ("Pack/.minecraft/options.txt", b"fov:0.5"),
+                (
+                    "Pack/.minecraft/launcher_accounts.json",
+                    b"{\"accounts\":{}}",
+                ),
+            ],
+        );
+
+        let report = install_pack(&path, &game_root, |_| {}).expect("install complete zip");
+
+        assert_eq!(report.override_files, 2);
+        assert_eq!(
+            fs::read_to_string(game_root.join("mods/example.jar")).expect("read mod"),
+            "mod"
+        );
+        assert!(game_root.join("config/example.toml").is_file());
+        assert!(!game_root.join("saves").exists());
+        assert!(!game_root.join("options.txt").exists());
+        assert!(!game_root.join("launcher_accounts.json").exists());
+        assert!(!game_root.join("versions").exists());
+
+        fs::remove_file(path).expect("remove test pack");
+        fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
+    fn exports_instance_as_a_reimportable_mrpack() {
+        let game_root = temporary_game_root("export");
+        fs::create_dir_all(game_root.join("mods")).expect("create mods");
+        fs::create_dir_all(game_root.join("config")).expect("create config");
+        fs::create_dir_all(game_root.join("saves/world")).expect("create saves");
+        fs::write(game_root.join("mods/example.jar"), b"mod").expect("write mod");
+        fs::write(game_root.join("config/example.toml"), b"enabled = true").expect("write config");
+        fs::write(game_root.join("saves/world/level.dat"), b"world").expect("write save");
+        fs::write(game_root.join("options.txt"), b"fov:0.5").expect("write options");
+        let destination = temporary_pack("export-output");
+        let options = super::PackExportOptions {
+            name: "Exported Pack".to_string(),
+            version: "test-1".to_string(),
+            game_version: "1.21.1".to_string(),
+            loader: Some(super::LoaderRef {
+                kind: LoaderKind::NeoForge,
+                version: "21.1.268".to_string(),
+            }),
+            include_user_files: false,
+        };
+
+        let report = super::export_instance_mrpack(&game_root, &destination, &options, |_| {})
+            .expect("export instance");
+
+        assert_eq!(report.file_count, 2);
+        let descriptor = inspect_pack(&destination).expect("inspect exported pack");
+        assert_eq!(descriptor.format, PackFormat::Modrinth);
+        assert_eq!(descriptor.name, "Exported Pack");
+        assert_eq!(descriptor.game_version.as_deref(), Some("1.21.1"));
+        assert_eq!(
+            descriptor.loader.expect("loader").kind,
+            LoaderKind::NeoForge
+        );
+        assert_eq!(descriptor.overrides.len(), 2);
+
+        let imported_root = temporary_game_root("export-import");
+        install_pack(&destination, &imported_root, |_| {}).expect("reinstall exported pack");
+        assert!(imported_root.join("mods/example.jar").is_file());
+        assert!(imported_root.join("config/example.toml").is_file());
+        assert!(!imported_root.join("saves").exists());
+        assert!(!imported_root.join("options.txt").exists());
+
+        fs::remove_file(destination).expect("remove exported pack");
+        fs::remove_dir_all(game_root).expect("remove export source");
+        fs::remove_dir_all(imported_root).expect("remove imported root");
     }
 
     #[test]

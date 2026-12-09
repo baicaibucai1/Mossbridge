@@ -2,9 +2,10 @@ use crate::instances::{CreateInstanceRequest, InstanceList, InstanceView};
 use crate::{AppState, mark_idle, try_mark_busy};
 use launcher_core::{
     GamePaths, InstalledVersion, LaunchConfig, LoaderKind, LoaderRef, MinecraftProfile,
-    PackContent, PackFormat, authenticate_with_device_code, detect_java, http, inspect_pack,
-    install_neoforge, install_version, launch, microsoft_client_id, ping_server,
-    refresh_saved_account, saved_profile, sign_out,
+    PackContent, PackDescriptor, PackExportOptions, PackExportReport, PackFormat,
+    authenticate_with_device_code, detect_java, http, inspect_pack, install_loader,
+    install_version, launch, microsoft_client_id, ping_server, refresh_saved_account,
+    saved_profile, sign_out,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ pub struct LauncherStatus {
     java_required_major: u32,
     java_install_supported: bool,
     game_version: String,
+    curseforge_key_configured: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -70,6 +72,19 @@ pub struct LaunchStarted {
 pub struct AccountStatus {
     configured: bool,
     profile: Option<MinecraftProfile>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurseForgeKeyStatus {
+    configured: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportInstanceRequest {
+    destination: String,
+    include_user_files: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -162,6 +177,10 @@ fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
         java_required_major: REQUIRED_JAVA_MAJOR,
         java_install_supported: cfg!(all(windows, target_arch = "x86_64")),
         game_version,
+        curseforge_key_configured: launcher_core::configured_curseforge_api_key()
+            .ok()
+            .flatten()
+            .is_some(),
     })
 }
 
@@ -222,6 +241,68 @@ pub async fn inspect_pack_file(path: String) -> Result<PackInspection, String> {
         .await
         .map_err(|error| format!("整合包识别任务失败: {error}"))?
         .map_err(|error| format!("整合包识别失败: {error:#}"))
+}
+
+#[tauri::command]
+pub async fn export_instance_pack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: ExportInstanceRequest,
+) -> Result<PackExportReport, String> {
+    let destination = request.destination.trim();
+    if destination.is_empty() {
+        return Err("导出路径为空".to_string());
+    }
+    let state = state.inner().clone();
+    if !try_mark_busy(&state) {
+        return Err("已有任务正在进行，请等待当前操作结束".to_string());
+    }
+    let instance = match state.active_instance() {
+        Ok(instance) => instance,
+        Err(error) => {
+            mark_idle(&state);
+            return Err(format!("读取当前实例失败: {error:#}"));
+        }
+    };
+    let game_version = instance
+        .minecraft_version
+        .clone()
+        .unwrap_or_else(|| GAME_VERSION.to_string());
+    let version = format!(
+        "export-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default()
+    );
+    let options = PackExportOptions {
+        name: instance.name,
+        version,
+        game_version,
+        loader: instance.loader,
+        include_user_files: request.include_user_files,
+    };
+    let app_for_task = app.clone();
+    let destination = PathBuf::from(destination);
+    let game_root = instance.game_root;
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        emit_stage(&app_for_task, "preparing", "正在整理实例文件", "info");
+        launcher_core::export_instance_mrpack(&game_root, &destination, &options, |progress| {
+            emit_stage(
+                &app_for_task,
+                "preparing",
+                format!(
+                    "正在导出整合包 {}/{}：{}",
+                    progress.current, progress.total, progress.path
+                ),
+                "info",
+            );
+        })
+    })
+    .await;
+    mark_idle(&state);
+    let result = joined.map_err(|error| format!("整合包导出任务失败: {error}"))?;
+    result.map_err(|error| format!("整合包导出失败: {error:#}"))
 }
 
 #[tauri::command]
@@ -315,21 +396,8 @@ pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result
     let package_count = descriptor.packages.len();
     let embedded_file_count = descriptor.embedded_file_count;
     let embedded_bytes = descriptor.embedded_bytes;
-    let format = descriptor.format;
-    let install_supported = format == PackFormat::Modrinth;
-    let install_blocked_reason = if install_supported {
-        None
-    } else {
-        Some(match format {
-            PackFormat::CurseForge => {
-                "CurseForge 清单只提供 projectID/fileID，文件解析与下载尚未接入；当前仅支持识别。"
-                    .to_string()
-            }
-            PackFormat::MultiMc => "MultiMC / Prism 实例导入尚未接入；当前仅支持识别。".to_string(),
-            PackFormat::CompleteZip => "完整实例 ZIP 导入尚未接入；当前仅支持识别。".to_string(),
-            PackFormat::Modrinth => unreachable!("Modrinth packs are install supported"),
-        })
-    };
+    let install_blocked_reason = pack_install_blocker(&descriptor);
+    let install_supported = install_blocked_reason.is_none();
 
     Ok(PackInspection {
         path: display_path,
@@ -355,6 +423,30 @@ pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result
         missing: descriptor.missing,
         warnings: descriptor.warnings,
     })
+}
+
+pub(crate) fn pack_install_blocker(descriptor: &PackDescriptor) -> Option<String> {
+    if descriptor.game_version.is_none() {
+        return Some("整合包未声明 Minecraft 版本，无法安全创建实例。".to_string());
+    }
+    match descriptor.format {
+        PackFormat::Modrinth | PackFormat::CurseForge => None,
+        PackFormat::MultiMc => {
+            Some("MultiMC / Prism 实例导入尚未接入；当前仅支持识别。".to_string())
+        }
+        PackFormat::CompleteZip => {
+            let contains_mods = descriptor
+                .content
+                .iter()
+                .any(|content| content.path.eq_ignore_ascii_case("mods"));
+            if descriptor.loader.is_none() && contains_mods {
+                return Some(
+                    "完整实例 ZIP 包含 mods，但无法确定加载器版本，已阻止安装。".to_string(),
+                );
+            }
+            None
+        }
+    }
 }
 
 #[tauri::command]
@@ -439,6 +531,36 @@ pub fn get_account_status() -> Result<AccountStatus, String> {
         configured: resolve_microsoft_client_id(None).is_ok(),
         profile,
     })
+}
+
+#[tauri::command]
+pub fn get_curseforge_key_status() -> Result<CurseForgeKeyStatus, String> {
+    let configured = launcher_core::configured_curseforge_api_key()
+        .map_err(|error| format!("读取 CurseForge API key 失败: {error:#}"))?
+        .is_some();
+    Ok(CurseForgeKeyStatus { configured })
+}
+
+#[tauri::command]
+pub async fn set_curseforge_api_key(key: String) -> Result<CurseForgeKeyStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::save_curseforge_api_key(&key)
+            .map_err(|error| format!("保存 CurseForge API key 失败: {error:#}"))
+    })
+    .await
+    .map_err(|error| format!("CurseForge API key 保存任务失败: {error}"))??;
+    Ok(CurseForgeKeyStatus { configured: true })
+}
+
+#[tauri::command]
+pub async fn clear_curseforge_api_key() -> Result<CurseForgeKeyStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::clear_curseforge_api_key()
+            .map_err(|error| format!("清除 CurseForge API key 失败: {error:#}"))
+    })
+    .await
+    .map_err(|error| format!("CurseForge API key 清除任务失败: {error}"))??;
+    Ok(CurseForgeKeyStatus { configured: false })
 }
 
 #[tauri::command]
@@ -745,35 +867,32 @@ where
             );
             install_version(client, paths, minecraft_version)
         }
-        Some(LoaderKind::NeoForge) => {
+        Some(kind) => {
             let loader = loader.expect("loader kind came from loader reference");
-            let java = java.ok_or_else(|| anyhow::anyhow!("安装 NeoForge 需要可用的 Java 21"))?;
             emit(
                 "checking",
                 format!(
-                    "正在准备 Minecraft {minecraft_version} + NeoForge {}",
+                    "正在准备 Minecraft {minecraft_version} + {} {}",
+                    loader_label(kind),
                     loader.version
                 ),
             );
-            let result = install_neoforge(
-                client,
-                paths,
-                minecraft_version,
-                &loader.version,
-                java,
-                |progress| emit(progress.stage, progress.message),
-            )?;
+            let result =
+                install_loader(client, paths, minecraft_version, loader, java, |progress| {
+                    emit(progress.stage, progress.message)
+                })?;
             Ok(result.version)
         }
-        Some(kind) => anyhow::bail!(
-            "当前版本尚未支持 {} 加载器，只能启动原版或 NeoForge",
-            match kind {
-                LoaderKind::Fabric => "Fabric",
-                LoaderKind::Quilt => "Quilt",
-                LoaderKind::Forge => "Forge",
-                LoaderKind::Vanilla | LoaderKind::NeoForge => unreachable!(),
-            }
-        ),
+    }
+}
+
+fn loader_label(kind: LoaderKind) -> &'static str {
+    match kind {
+        LoaderKind::Vanilla => "Vanilla",
+        LoaderKind::Fabric => "Fabric",
+        LoaderKind::Quilt => "Quilt",
+        LoaderKind::Forge => "Forge",
+        LoaderKind::NeoForge => "NeoForge",
     }
 }
 

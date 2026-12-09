@@ -168,6 +168,10 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     hash_file(path, HashAlgorithm::Sha256)
 }
 
+pub fn sha512_file(path: &Path) -> Result<String> {
+    hash_file(path, HashAlgorithm::Sha512)
+}
+
 fn hash_file(path: &Path, algorithm: HashAlgorithm) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = FileHasher::new(algorithm);
@@ -195,6 +199,7 @@ pub fn download_if_needed(
         destination,
         expected_sha1.map(|value| (HashAlgorithm::Sha1, value)),
         expected_size,
+        None,
     )
 }
 
@@ -211,6 +216,7 @@ pub fn download_if_needed_sha256(
         destination,
         expected_sha256.map(|value| (HashAlgorithm::Sha256, value)),
         expected_size,
+        None,
     )
 }
 
@@ -227,6 +233,26 @@ pub fn download_if_needed_sha512(
         destination,
         expected_sha512.map(|value| (HashAlgorithm::Sha512, value)),
         expected_size,
+        None,
+    )
+}
+
+pub fn download_if_needed_sha1_with_header(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    header_name: &str,
+    header_value: &str,
+    expected_sha1: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<bool> {
+    download_verified(
+        client,
+        url,
+        destination,
+        expected_sha1.map(|value| (HashAlgorithm::Sha1, value)),
+        expected_size,
+        Some((header_name, header_value)),
     )
 }
 
@@ -236,6 +262,7 @@ fn download_verified(
     destination: &Path,
     expected_hash: Option<(HashAlgorithm, &str)>,
     expected_size: Option<u64>,
+    request_header: Option<(&str, &str)>,
 ) -> Result<bool> {
     if destination.is_file() {
         if let Some((algorithm, expected)) = expected_hash {
@@ -260,7 +287,14 @@ fn download_verified(
     let mut last_error = None;
 
     for attempt in 1..=5 {
-        match download_once(client, url, &temp, expected_hash, expected_size) {
+        match download_once(
+            client,
+            url,
+            &temp,
+            expected_hash,
+            expected_size,
+            request_header,
+        ) {
             Ok(()) => {
                 if destination.exists() {
                     fs::remove_file(destination)
@@ -295,9 +329,13 @@ fn download_once(
     destination: &Path,
     expected_hash: Option<(HashAlgorithm, &str)>,
     expected_size: Option<u64>,
+    request_header: Option<(&str, &str)>,
 ) -> Result<()> {
-    let mut response: Response = client
-        .get(url)
+    let mut request = client.get(url);
+    if let Some((name, value)) = request_header {
+        request = request.header(name, value);
+    }
+    let mut response: Response = request
         .send()
         .with_context(|| format!("GET {url}"))?
         .error_for_status()

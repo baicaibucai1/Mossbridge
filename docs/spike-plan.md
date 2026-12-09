@@ -24,23 +24,30 @@
   - 自动安装使用 Adoptium Temurin JRE 21 Windows x64：API 元数据、优先清华镜像、官方 Release 回退、SHA-256/大小校验、安全 ZIP 解压和安装后 `java -version` 复验
   - 已用真实网络下载验证：Temurin `21.0.13.1+2-LTS`；安装命令为 `target\debug\launcher-cli.exe java install --root <dir>`
   - 边界：自动安装仅支持 Windows x64；网络受限时仍可通过 `MOSSBRIDGE_JAVA` / `JAVA_HOME` 指定 Java
-- S3 包体识别：完成识别矩阵（2026-12-09）
+- S3 包体识别与导入：完成识别矩阵（2026-12-09）
   - Modrinth `.mrpack`：读取 ZIP 中央目录与 `modrinth.index.json`，还原名称、版本、Minecraft、加载器、文件、下载源和 overrides
   - CurseForge：校验 `manifest.json` 的 `manifestType` / `manifestVersion` / `minecraft.version` / primary 加载器，输出 `projectID/fileID` 引用与 overrides
   - MultiMC / Prism：读取 `mmc-pack.json` 与 `instance.cfg`，解析 `net.minecraft` 和加载器组件，识别 `minecraft/` 或 `.minecraft/` 游戏根
   - 完整实例 ZIP：支持无包装、单层目录包装、`.minecraft/`、`minecraft/`；从 `versions/<id>/<id>.json` 推断版本和常见加载器，失败时写入 `missing`
   - 已校验路径穿越、大小写冲突/重复路径、符号链接、Windows 保留设备名、无效下载协议、重复 CurseForge project/file、多个游戏根和服务端目录
-  - 识别阶段不解压、不执行包内文件；安装阶段仅支持 Modrinth，其他格式在 UI 中禁用安装
+  - 识别阶段不解压、不执行包内文件；安装阶段支持 Modrinth、CurseForge 和元数据完整的完整实例 ZIP
+  - CurseForge 通过官方批量 API 解析文件，要求个人 API key；安装前校验 projectID/fileID、文件名、大小、SHA-1 与下载 URL
+  - 完整实例 ZIP 会跳过运行库、资源、日志、存档、个人设置和账号文件；缺少 Minecraft 版本或 mods 无法识别加载器时阻止安装
+  - 安装写入使用事务日志，覆盖先备份、失败逆序恢复；启动安装任务时自动恢复中断事务
   - CLI：`target\debug\launcher-cli.exe pack inspect <file.mrpack|zip>`
-  - 尚未实现 CurseForge / 完整 ZIP 的导入流水线和加载器运行时安装
-- S5 Forge/NeoForge：已完成 NeoForge 客户端链路（2026-12-09）
+  - CLI 安装：`target\debug\launcher-cli.exe pack install <file.mrpack|zip> --root <dir>`
+  - 导出：`target\debug\launcher-cli.exe pack export --root <game-dir> --output <file.mrpack>`
+- S5 Forge/NeoForge/Fabric/Quilt：完成基础加载器链路（2026-12-09）
   - 使用官方 NeoForge installer 的 headless `--installClient` 流程，不复制或自行重写 processors
   - 下载 `neoforge-{version}-installer.jar`，同时下载并校验 `.sha256`；installer 缓存在 `<root>/downloads/loaders/neoforge/<version>/`
   - 自动生成最小 `launcher_profiles.json`，installer 日志写入 `<root>/logs/loaders/neoforge-<version>-install.log`
   - `prepare_local_version` 支持 `inheritsFrom` 合并、父/子 libraries 覆盖和 `arguments.jvm/game` 追加；生成加载器同名版本 jar，满足 NeoForge `-DignoreList` 约束
   - 真实启动验证成功：NeoForge `21.1.268` 加载、Minecraft `1.21.1` 进入资源初始化、进程正常退出；classpath 107 项
   - 启动参数已确认包含 `--quickPlayMultiplayer`，连接地址来自当前实例
-  - 已知边界：失败时不自动回滚 installer 已写入的文件；当前只实现 NeoForge，Forge/Fabric/Quilt 会明确拒绝；代理认证参数尚未传递给 Java installer
+  - Forge 已用 `1.21.1` + `52.1.20` 官方 installer 实测安装；版本 JSON 中空下载 URL 的 client artifact 会校验本地文件后复用
+  - Fabric `0.16.14` 与 Quilt `0.30.2` 已实测安装，分别生成 `fabric-loader-0.16.14-1.21.1` 与 `quilt-loader-0.30.2-1.21.1`
+  - 加载器版本目录和 `launcher_profiles.json` 使用事务备份；保留式备份让 installer 原地修改 profile，失败时恢复原文件
+  - 已知边界：installer 下载的共享 libraries 在失败后保留为缓存；代理认证参数尚未传递给 Java installer
 - S4 微软登录：实现完成，等待 Azure 应用 client ID 联调（2026-12-09）
   - 设备码 OAuth、Xbox Live、XSTS（RETAIL）、Minecraft Services 登录、entitlements 与 profile 链路已实现
   - refresh token 与公开档案保存到 Windows Credential Manager；access token 不落盘，调试输出脱敏
@@ -56,7 +63,7 @@
   - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
   - 当前桌面端已支持独立实例目录；版本、运行库和资源文件仍共用
   - 安装版不会打包完整 JRE，首次使用按需下载到共享 Java 目录
-- 下一步：联调 S4 微软登录，再补 CurseForge / 完整 ZIP 导入、整合包导出与安装事务回滚
+- 下一步：联调 S4 微软登录；其余计划项（CurseForge、完整 ZIP、Forge/Fabric/Quilt、导出和安装回滚）已完成
 
 ## 1. 为什么先做 Spike
 
@@ -177,7 +184,7 @@ launcher-cli auth login
 
 如果这一项在时间盒内无法稳定，记录具体阻塞点，不要用“再试几天”掩盖风险。
 
-当前实现状态（2026-12-09）：NeoForge `21.1.268` + Minecraft `1.21.1` 已通过官方 installer headless 安装并真实启动。Forge 尚未接入；当前工作目录为游戏根目录，installer 失败会保留部分文件并返回日志尾部，回滚需要后续事务层补齐。
+当前实现状态（2026-12-09）：NeoForge `21.1.268`、Forge `52.1.20`、Fabric `0.16.14` 和 Quilt `0.30.2` 均已用 Minecraft `1.21.1` 实测安装并通过 `launch --dry-run`。Forge/NeoForge 使用官方 installer headless 流程；Fabric/Quilt 使用官方 meta profile。版本目录、`launcher_profiles.json` 写入已纳入事务回滚；共享 libraries 作为缓存保留。
 
 ### S6. Tauri 薄壳
 

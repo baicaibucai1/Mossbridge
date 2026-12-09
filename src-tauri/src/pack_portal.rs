@@ -1,7 +1,10 @@
-use crate::commands::{PackInspection, emit_stage, inspect_pack_for_display};
+use crate::commands::{PackInspection, emit_stage, inspect_pack_for_display, pack_install_blocker};
 use crate::instances::{CreateInstanceRequest, InstanceView};
 use crate::{AppState, mark_idle, try_mark_busy};
 use anyhow::{Context, Result, bail};
+use launcher_core::{
+    PackFormat, PackInstallOptions, configured_curseforge_api_key, install_pack_with_options,
+};
 use mossbridge_protocol::{PackCatalog, validate_pack_catalog};
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
@@ -86,6 +89,21 @@ pub async fn install_pack_instance(
             .await
             .map_err(|error| format!("整合包识别任务失败: {error}"))?
             .map_err(|error| format!("整合包识别失败: {error:#}"))?;
+    if let Some(reason) = pack_install_blocker(&descriptor) {
+        return Err(reason);
+    }
+    let install_options = if descriptor.format == PackFormat::CurseForge {
+        let api_key = configured_curseforge_api_key()
+            .map_err(|error| format!("读取 CurseForge API key 失败: {error:#}"))?
+            .ok_or_else(|| {
+                "安装 CurseForge 整合包前，请先在设置中保存 CurseForge API key".to_string()
+            })?;
+        PackInstallOptions {
+            curseforge_api_key: Some(api_key),
+        }
+    } else {
+        PackInstallOptions::default()
+    };
 
     let state = state.inner().clone();
     if !try_mark_busy(&state) {
@@ -114,21 +132,36 @@ pub async fn install_pack_instance(
     let game_root = PathBuf::from(&created.game_root);
     let app_for_task = app.clone();
     let pack_for_task = pack_path.clone();
+    let pack_format = descriptor.format;
+    let install_options_for_task = install_options.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<()> {
         emit_stage(&app_for_task, "preparing", "正在准备整合包安装目录", "info");
         fs::create_dir_all(&game_root)
             .with_context(|| format!("创建实例目录 {}", game_root.display()))?;
-        let report = launcher_core::install_pack(&pack_for_task, &game_root, |progress| {
+        if pack_format == PackFormat::CurseForge {
             emit_stage(
                 &app_for_task,
-                "downloading",
-                format!(
-                    "正在安装整合包 {}/{}：{}",
-                    progress.current, progress.total, progress.path
-                ),
+                "checking",
+                "正在通过 CurseForge API 解析文件清单",
                 "info",
             );
-        })?;
+        }
+        let report = install_pack_with_options(
+            &pack_for_task,
+            &game_root,
+            &install_options_for_task,
+            |progress| {
+                emit_stage(
+                    &app_for_task,
+                    "downloading",
+                    format!(
+                        "正在安装整合包 {}/{}：{}",
+                        progress.current, progress.total, progress.path
+                    ),
+                    "info",
+                );
+            },
+        )?;
         emit_stage(
             &app_for_task,
             "preparing",
