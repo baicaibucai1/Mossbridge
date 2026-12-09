@@ -125,6 +125,32 @@ export interface PackInspection {
   warnings: string[];
 }
 
+export interface PackCatalogEntry {
+  id: string;
+  name: string;
+  fileName: string;
+  size: number;
+  sha256: string;
+  downloadUrl: string;
+}
+
+export interface PackCatalog {
+  schemaVersion: number;
+  server: string | null;
+  packs: PackCatalogEntry[];
+}
+
+export interface ServerPackDownload {
+  path: string;
+  inspection: PackInspection;
+}
+
+export interface InstallPackInstanceRequest {
+  name: string;
+  server: string;
+  packPath: string;
+}
+
 export type StageKind =
   | "checking"
   | "downloading"
@@ -263,6 +289,43 @@ export async function inspectPack(path: string): Promise<PackInspection> {
   }
 
   return invoke<PackInspection>("inspect_pack_file", { path });
+}
+
+export async function listServerPacks(
+  baseUrl: string,
+  accessKey: string,
+): Promise<PackCatalog> {
+  if (!isTauriRuntime()) {
+    throw new Error("服务器整合包目录需要在桌面应用中使用");
+  }
+
+  return invoke<PackCatalog>("list_server_packs", { baseUrl, accessKey });
+}
+
+export async function downloadServerPack(
+  baseUrl: string,
+  accessKey: string,
+  packId: string,
+): Promise<ServerPackDownload> {
+  if (!isTauriRuntime()) {
+    throw new Error("下载服务器整合包需要在桌面应用中使用");
+  }
+
+  return invoke<ServerPackDownload>("download_server_pack", {
+    baseUrl,
+    accessKey,
+    packId,
+  });
+}
+
+export async function installPackInstance(
+  request: InstallPackInstanceRequest,
+): Promise<GameInstance> {
+  if (!isTauriRuntime()) {
+    throw new Error("安装整合包需要在桌面应用中使用");
+  }
+
+  return invoke<GameInstance>("install_pack_instance", { request });
 }
 
 export async function getServerStatus(

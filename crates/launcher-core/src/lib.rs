@@ -11,8 +11,8 @@ pub mod version;
 pub use java::{JavaRuntime, detect_java, inspect_java};
 pub use launch::{LaunchConfig, launch, offline_uuid};
 pub use packs::{
-    FileSide, LoaderKind, LoaderRef, PackDescriptor, PackFile, PackFormat, PackOverride,
-    inspect_pack,
+    FileSide, LoaderKind, LoaderRef, PackDescriptor, PackFile, PackFormat, PackInstallProgress,
+    PackInstallReport, PackOverride, inspect_pack, install_pack,
 };
 pub use paths::GamePaths;
 pub use server_status::{ServerStatus, parse_server_address, ping_server};

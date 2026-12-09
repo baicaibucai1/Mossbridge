@@ -9,7 +9,7 @@
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、Java 21 检测、客户端检查/安装、Modrinth `.mrpack` 识别、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
+- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、Java 21 检测、客户端检查/安装、Modrinth `.mrpack` 识别与客户端文件安装、服务端整合包目录与 Bearer 鉴权、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
 - 安装包：`target/release/bundle/nsis/Mossbridge_0.1.0_x64-setup.exe`
 - 最后更新：2026-12-09
 
@@ -43,7 +43,7 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
 - `%APPDATA%\Mossbridge\instances\<instance-id>`：新建实例的独立游戏目录，只存放该服务器的 mods、config、存档、资源包等。
 - `%APPDATA%\Mossbridge\instances.json`：实例名称、服务器地址和当前实例。
 
-左侧底部的“实例管理”入口可切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。关闭主窗口时会最小化到任务栏并在系统托盘保留入口，托盘菜单可重新打开或彻底退出。
+左侧底部的“实例管理”入口可切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。实例管理可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack`；确认后会创建独立实例并安装客户端文件。关闭主窗口时应用会隐藏到系统托盘通知区域，不在任务栏保留窗口；点击托盘图标或菜单可重新打开，托盘菜单也可彻底退出。
 
 首次以 Mossbridge 启动时，如果新数据目录不存在且旧目录 `%APPDATA%\MCLauncher\minecraft` 存在，启动器会尝试将旧目录原子迁移到新位置；迁移失败时继续使用旧目录，保证已有客户端仍可启动。
 
@@ -103,7 +103,7 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 
 启动 1.21.1 时使用 Minecraft 的 `--quickPlayMultiplayer` 参数直接连接服务器，不进入单人游戏主界面。
 
-整合包识别目前支持 Modrinth `.mrpack`，会读取 `modrinth.index.json`，解析 Minecraft/加载器版本、文件哈希、下载源、`env` 标记与 `overrides`，并拒绝路径穿越、重复路径、符号链接和 Windows 保留设备名。识别阶段不会解压或执行包内文件。
+整合包识别目前支持 Modrinth `.mrpack`，会读取 `modrinth.index.json`，解析 Minecraft/加载器版本、文件哈希、下载源、`env` 标记与 `overrides`，并拒绝路径穿越、重复路径、符号链接和 Windows 保留设备名。识别阶段不会解压或执行包内文件；安装阶段只下载 client/both 文件并解压 `overrides` 与 `client-overrides`，不会执行包内程序。Forge/NeoForge/Fabric 等加载器运行时安装仍在后续流水线中。
 
 服务器同步探测会优先检查 Minecraft 端口的下一个端口（HTTPS，失败后回退 HTTP，如 `35383` → `35384`）以及 `/.well-known/mossbridge.json`。清单必须声明同一个 Minecraft 服务器地址；本地 mods、配置和资源包一致时显示“Mossbridge · 已同步”，有差异时显示“需更新”，可在界面内一键下载并校验。服务端发布工具见 [tools/server-cli](tools/server-cli/README.md)。
 
@@ -117,4 +117,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-按 `docs/spike-plan.md` 继续完成 Java 自动安装、加载器安装、整合包安装/校验、CurseForge 与完全 zip 识别、微软登录和整合包导出。
+按 `docs/spike-plan.md` 继续完成 Java 自动安装、加载器运行时安装、CurseForge 与完全 zip 识别、微软登录和整合包导出。

@@ -8,25 +8,31 @@ import {
   type ReactNode,
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   applyServerSync,
   checkServerSync,
   choosePackFile,
   createInstance,
+  downloadServerPack,
   getLauncherStatus,
   getInstances,
   getServerStatus,
   inspectPack,
+  installPackInstance,
   isTauriRuntime,
   launchGame,
-  prepareGame,
+  listServerPacks,
   subscribeToLauncherEvents,
   switchInstance,
   updateInstanceServer,
   type GameInstance,
+  type InstallPackInstanceRequest,
   type InstanceList,
   type LauncherStatus,
   type LoaderKind,
+  type PackCatalog,
+  type PackCatalogEntry,
   type PackFormat,
   type PackInspection,
   type ServerStatus,
@@ -215,10 +221,6 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [pid, setPid] = useState<number | null>(null);
-  const [packBusy, setPackBusy] = useState(false);
-  const [packInspection, setPackInspection] = useState<PackInspection | null>(
-    null,
-  );
   const [bootReady, setBootReady] = useState(false);
   const [bootMounted, setBootMounted] = useState(true);
   const [statusSettled, setStatusSettled] = useState(false);
@@ -245,6 +247,7 @@ export default function App() {
   const loadingMessages = useRef(loadLoadingMessages());
   const serverRequestId = useRef(0);
   const syncRequestId = useRef(0);
+  const instanceOperationActive = useRef(false);
   const activeServerAddress =
     settings.server.trim() || DEFAULT_SERVER_ADDRESS;
   const [debouncedServerAddress, setDebouncedServerAddress] =
@@ -254,7 +257,6 @@ export default function App() {
     instanceList?.instances.find(
       (instance) => instance.id === instanceList.activeId,
     ) ?? null;
-  const closePackInspection = useCallback(() => setPackInspection(null), []);
   const closeInstanceDialog = useCallback(
     () => setInstanceDialogOpen(false),
     [],
@@ -581,7 +583,9 @@ export default function App() {
     subscribeToLauncherEvents({
       onStage: (payload: StagePayload) => {
         pushActivity(payload.stage, payload.message, payload.level);
-        const nextPhase = phaseFromStage(payload.stage);
+        const nextPhase = instanceOperationActive.current
+          ? null
+          : phaseFromStage(payload.stage);
         if (nextPhase) {
           setPhase(nextPhase);
         }
@@ -620,66 +624,6 @@ export default function App() {
       unsubscribe?.();
     };
   }, [pushActivity]);
-
-  const handlePrepare = async () => {
-    if (!tauriRuntime || busy || instanceBusy || phase !== "idle") {
-      return;
-    }
-
-    setBusy("preparing");
-    setError(null);
-    pushActivity("checking", "正在检查 Minecraft 与运行环境");
-
-    try {
-      const result = await prepareGame();
-      setReady(result.installed);
-      setStatus((current) =>
-        current ? { ...current, dataRoot: result.dataRoot } : current,
-      );
-      pushActivity(
-        "preparing",
-        `Minecraft ${result.version} 已准备完成`,
-        "success",
-      );
-    } catch (reason) {
-      const message = errorMessage(reason);
-      setError(message);
-      pushActivity("error", message, "error");
-    } finally {
-      setBusy(null);
-      setPhase("idle");
-    }
-  };
-
-  const handleInspectPack = async () => {
-    if (!tauriRuntime || packBusy) {
-      return;
-    }
-
-    setPackBusy(true);
-    setError(null);
-
-    try {
-      const path = await choosePackFile();
-      if (!path) {
-        return;
-      }
-
-      const inspection = await inspectPack(path);
-      setPackInspection(inspection);
-      pushActivity(
-        "checking",
-        `已识别整合包：${inspection.name} ${inspection.version}`,
-        "success",
-      );
-    } catch (reason) {
-      const message = errorMessage(reason);
-      setError(message);
-      pushActivity("error", message, "error");
-    } finally {
-      setPackBusy(false);
-    }
-  };
 
   const adoptInstance = useCallback(
     async (next: GameInstance) => {
@@ -726,6 +670,7 @@ export default function App() {
     }
 
     setInstanceBusy(true);
+    instanceOperationActive.current = true;
     setInstanceDialogError(null);
     try {
       const next = await switchInstance(id);
@@ -739,6 +684,8 @@ export default function App() {
       setInstanceDialogError(errorMessage(reason));
       return false;
     } finally {
+      instanceOperationActive.current = false;
+      setPhase("idle");
       setInstanceBusy(false);
     }
   };
@@ -756,6 +703,7 @@ export default function App() {
     }
 
     setInstanceBusy(true);
+    instanceOperationActive.current = true;
     setInstanceDialogError(null);
     try {
       const next = await createInstance({ name, server });
@@ -769,6 +717,52 @@ export default function App() {
       setInstanceDialogError(errorMessage(reason));
       return false;
     } finally {
+      instanceOperationActive.current = false;
+      setPhase("idle");
+      setInstanceBusy(false);
+    }
+  };
+
+  const handleInstallPackInstance = async (
+    request: InstallPackInstanceRequest,
+    loaderKind: LoaderKind | null,
+  ): Promise<boolean> => {
+    if (!tauriRuntime || instanceBusy) {
+      return false;
+    }
+    if (busy || phase !== "idle") {
+      setInstanceDialogError("游戏运行或任务进行中时不能安装整合包");
+      return false;
+    }
+
+    setInstanceBusy(true);
+    instanceOperationActive.current = true;
+    setInstanceDialogError(null);
+    pushActivity(
+      "preparing",
+      `正在创建实例「${request.name}」并安装整合包`,
+    );
+    try {
+      const next = await installPackInstance(request);
+      setInstanceList((current) =>
+        current ? withActiveInstance(current, next) : current,
+      );
+      await adoptInstance(next);
+      pushActivity(
+        "preparing",
+        loaderKind && loaderKind !== "vanilla"
+          ? `实例「${next.name}」的客户端文件已安装；${LOADER_LABELS[loaderKind]} 加载器运行时仍需后续安装`
+          : `实例「${next.name}」已创建，整合包安装完成`,
+        loaderKind && loaderKind !== "vanilla" ? "warning" : "success",
+      );
+      setInstanceDialogOpen(false);
+      return true;
+    } catch (reason) {
+      setInstanceDialogError(errorMessage(reason));
+      return false;
+    } finally {
+      instanceOperationActive.current = false;
+      setPhase("idle");
       setInstanceBusy(false);
     }
   };
@@ -1194,49 +1188,6 @@ export default function App() {
                   </>
                 )}
               </button>
-
-              <button
-                className="button button-secondary"
-                type="button"
-                onClick={handlePrepare}
-                disabled={
-                  !tauriRuntime ||
-                  busy !== null ||
-                  instanceBusy ||
-                  phase !== "idle"
-                }
-              >
-                {busy === "preparing" ? (
-                  <>
-                    <Spinner />
-                    正在检查
-                  </>
-                ) : (
-                  <>
-                    <DownloadIcon />
-                    检查并安装
-                  </>
-                )}
-              </button>
-
-              <button
-                className="button button-secondary"
-                type="button"
-                onClick={handleInspectPack}
-                disabled={!tauriRuntime || packBusy}
-              >
-                {packBusy ? (
-                  <>
-                    <Spinner />
-                    正在识别
-                  </>
-                ) : (
-                  <>
-                    <PackageIcon />
-                    识别整合包
-                  </>
-                )}
-              </button>
             </div>
 
             {!javaAvailable && status && (
@@ -1375,23 +1326,19 @@ export default function App() {
         </aside>
       </main>
 
-      {packInspection && (
-        <PackDialog
-          inspection={packInspection}
-          onClose={closePackInspection}
-        />
-      )}
-
       {instanceDialogOpen && instanceList && (
         <InstanceDialog
           list={instanceList}
           busy={instanceActionsLocked}
+          operationBusy={instanceBusy}
           error={instanceDialogError}
+          tauriRuntime={tauriRuntime}
           busyMessage={
             busy || phase !== "idle" ? "游戏或任务进行中时不能切换实例" : undefined
           }
           onSwitch={handleSwitchInstance}
           onCreate={handleCreateInstance}
+          onInstallPack={handleInstallPackInstance}
           onClose={closeInstanceDialog}
         />
       )}
@@ -1752,25 +1699,53 @@ function SettingsDialog({
 function InstanceDialog({
   list,
   busy,
+  operationBusy,
   error,
   busyMessage,
+  tauriRuntime,
   onSwitch,
   onCreate,
+  onInstallPack,
   onClose,
 }: {
   list: InstanceList;
   busy: boolean;
+  operationBusy: boolean;
   error: string | null;
   busyMessage?: string;
+  tauriRuntime: boolean;
   onSwitch: (id: string) => Promise<boolean>;
   onCreate: (name: string, server: string) => Promise<boolean>;
+  onInstallPack: (
+    request: InstallPackInstanceRequest,
+    loaderKind: LoaderKind | null,
+  ) => Promise<boolean>;
   onClose: () => void;
 }) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const [name, setName] = useState("");
   const [server, setServer] = useState("");
+  const [cliUrl, setCliUrl] = useState("");
+  const [accessKey, setAccessKey] = useState("");
+  const [catalog, setCatalog] = useState<PackCatalog | null>(null);
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [packBusy, setPackBusy] = useState(false);
+  const [selectedPack, setSelectedPack] = useState<{
+    path: string;
+    inspection: PackInspection;
+  } | null>(null);
+  const [packDialogOpen, setPackDialogOpen] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [installPending, setInstallPending] = useState(false);
+  const acceptPackPathRef = useRef<(path: string) => void>(() => undefined);
   const active =
     list.instances.find((instance) => instance.id === list.activeId) ?? null;
+  const locked = busy || installPending;
+  const closeLocked = operationBusy || installPending;
+  const localActionBusy =
+    locked || packBusy || catalogBusy || downloadingId !== null;
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -1778,7 +1753,7 @@ function InstanceDialog({
     closeButtonRef.current?.focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !packDialogOpen && !closeLocked) {
         onClose();
       }
     };
@@ -1788,22 +1763,194 @@ function InstanceDialog({
       document.body.style.overflow = previousOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [onClose]);
+  }, [closeLocked, onClose, packDialogOpen]);
 
-  const handleCreate = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const inspectAndSelect = useCallback(
+    async (path: string) => {
+      if (localActionBusy || !path.toLowerCase().endsWith(".mrpack")) {
+        return;
+      }
+
+      setPackBusy(true);
+      setLocalError(null);
+      try {
+        const inspection = await inspectPack(path);
+        setSelectedPack({ path, inspection });
+        setName((current) => (current.trim() ? current : inspection.name));
+        setServer((current) =>
+          current.trim() ? current : (catalog?.server ?? ""),
+        );
+      } catch (reason) {
+        setLocalError(errorMessage(reason));
+      } finally {
+        setPackBusy(false);
+      }
+    },
+    [catalog?.server, localActionBusy],
+  );
+
+  acceptPackPathRef.current = (path) => {
+    void inspectAndSelect(path);
+  };
+
+  useEffect(() => {
+    if (!tauriRuntime) {
+      return;
+    }
+
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setDragActive(true);
+          return;
+        }
+        if (event.payload.type === "leave") {
+          setDragActive(false);
+          return;
+        }
+        if (event.payload.type === "drop") {
+          setDragActive(false);
+          const path = event.payload.paths.find((candidate) =>
+            candidate.toLowerCase().endsWith(".mrpack"),
+          );
+          if (path) {
+            acceptPackPathRef.current(path);
+          } else {
+            setLocalError("请拖入 .mrpack 格式的 Modrinth 整合包");
+          }
+        }
+      })
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      })
+      .catch((reason) => {
+        console.warn("无法监听文件拖放", reason);
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [tauriRuntime]);
+
+  const handleChoosePack = async () => {
+    if (localActionBusy) {
+      return;
+    }
+    try {
+      const path = await choosePackFile();
+      if (path) {
+        await inspectAndSelect(path);
+      }
+    } catch (reason) {
+      setLocalError(errorMessage(reason));
+    }
+  };
+
+  const handleScanServer = async () => {
+    if (localActionBusy || !cliUrl.trim()) {
+      return;
+    }
+
+    setCatalogBusy(true);
+    setLocalError(null);
+    try {
+      const next = await listServerPacks(cliUrl.trim(), accessKey);
+      setCatalog(next);
+      if (next.packs.length === 0) {
+        setLocalError("服务器没有提供可下载的整合包");
+      }
+      if (!server.trim() && next.server) {
+        setServer(next.server);
+      }
+    } catch (reason) {
+      setCatalog(null);
+      setLocalError(serverPackErrorMessage(reason));
+    } finally {
+      setCatalogBusy(false);
+    }
+  };
+
+  const handleDownloadPack = async (entry: PackCatalogEntry) => {
+    if (localActionBusy) {
+      return;
+    }
+
+    setDownloadingId(entry.id);
+    setLocalError(null);
+    try {
+      const downloaded = await downloadServerPack(
+        cliUrl.trim(),
+        accessKey,
+        entry.id,
+      );
+      setSelectedPack({
+        path: downloaded.path,
+        inspection: downloaded.inspection,
+      });
+      setName((current) =>
+        current.trim() ? current : downloaded.inspection.name,
+      );
+      setServer((current) =>
+        current.trim() ? current : (catalog?.server ?? ""),
+      );
+    } catch (reason) {
+      setLocalError(serverPackErrorMessage(reason));
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  const handleCreateBlank = () => {
     const trimmedName = name.trim();
     const trimmedServer = server.trim();
-    if (!busy && trimmedName && trimmedServer) {
+    if (!localActionBusy && trimmedName && trimmedServer) {
+      setLocalError(null);
       void onCreate(trimmedName, trimmedServer);
     }
   };
+
+  const handleInstall = async () => {
+    const trimmedName = name.trim();
+    const trimmedServer = server.trim();
+    if (localActionBusy || !selectedPack || !trimmedName || !trimmedServer) {
+      return;
+    }
+
+    setLocalError(null);
+    setInstallPending(true);
+    try {
+      await onInstallPack(
+        {
+          name: trimmedName,
+          server: trimmedServer,
+          packPath: selectedPack.path,
+        },
+        selectedPack.inspection.loader?.kind ?? null,
+      );
+    } finally {
+      setInstallPending(false);
+    }
+  };
+
+  const loaderLabel = selectedPack?.inspection.loader
+    ? `${LOADER_LABELS[selectedPack.inspection.loader.kind]} ${
+        selectedPack.inspection.loader.version
+      }`
+    : "Vanilla";
+  const visibleError = localError ?? error;
 
   return (
     <div
       className="modal-backdrop"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) {
+        if (!closeLocked && event.target === event.currentTarget) {
           onClose();
         }
       }}
@@ -1817,14 +1964,15 @@ function InstanceDialog({
         <header className="instance-dialog-header">
           <div>
             <span className="instance-dialog-kicker">GAME INSTANCES</span>
-            <h2 id="instance-dialog-title">更换实例</h2>
-            <p>每个实例拥有独立的服务器地址和游戏文件。</p>
+            <h2 id="instance-dialog-title">实例管理</h2>
+            <p>从服务器获取整合包，或拖入本地 .mrpack 创建独立实例。</p>
           </div>
           <button
             ref={closeButtonRef}
             className="pack-dialog-close"
             type="button"
-            aria-label="关闭实例选择"
+            aria-label="关闭实例管理"
+            disabled={closeLocked}
             onClick={onClose}
           >
             ×
@@ -1846,7 +1994,7 @@ function InstanceDialog({
                 className={`instance-row${isActive ? " is-active" : ""}`}
                 type="button"
                 key={instance.id}
-                disabled={busy}
+                disabled={localActionBusy}
                 title={instance.gameRoot}
                 onClick={() => void onSwitch(instance.id)}
               >
@@ -1867,14 +2015,15 @@ function InstanceDialog({
           })}
         </div>
 
-        <form className="instance-create" onSubmit={handleCreate}>
+        <section className="instance-create">
           <div className="instance-create-heading">
             <div>
-              <h3>新建实例</h3>
-              <p>用于另一个服务器，文件不会与现有实例混用。</p>
+              <h3>安装新实例</h3>
+              <p>每个实例独立保存服务器地址、mods、配置和存档。</p>
             </div>
             <span>{list.instances.length} / 32</span>
           </div>
+
           <div className="instance-create-grid">
             <label>
               <span>实例名称</span>
@@ -1885,7 +2034,7 @@ function InstanceDialog({
                 placeholder={`例如：${active?.name ?? "朋友的新服"}`}
                 autoComplete="off"
                 spellCheck={false}
-                disabled={busy}
+                disabled={locked}
                 onChange={(event) => setName(event.target.value)}
               />
             </label>
@@ -1898,39 +2047,242 @@ function InstanceDialog({
                 placeholder="play.example.com:25565"
                 autoComplete="off"
                 spellCheck={false}
-                disabled={busy}
+                disabled={locked}
                 onChange={(event) => setServer(event.target.value)}
               />
             </label>
           </div>
-          <button
-            className="button button-primary instance-create-submit"
-            type="submit"
-            disabled={busy || !name.trim() || !server.trim()}
-          >
-            {busy ? (
-              <>
-                <Spinner />
-                正在处理
-              </>
-            ) : (
-              <>
-                <PlusIcon />
-                创建并切换
-              </>
-            )}
-          </button>
-        </form>
 
-        {error && (
+          <div className="instance-remote">
+            <div className="instance-section-label">
+              <div>
+                <strong>从服务器 CLI 获取</strong>
+                <span>HTTP 仅适合内网，公网请使用 HTTPS 反向代理</span>
+              </div>
+            </div>
+            <div className="instance-create-grid instance-cli-grid">
+              <label>
+                <span>CLI 地址</span>
+                <input
+                  type="text"
+                  value={cliUrl}
+                  maxLength={512}
+                  placeholder="http://host:35384"
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={localActionBusy}
+                  onChange={(event) => {
+                    setCliUrl(event.target.value);
+                    setCatalog(null);
+                  }}
+                />
+              </label>
+              <label>
+                <span>访问密钥</span>
+                <input
+                  type="password"
+                  value={accessKey}
+                  maxLength={512}
+                  placeholder="可留空"
+                  autoComplete="off"
+                  disabled={localActionBusy}
+                  onChange={(event) => {
+                    setAccessKey(event.target.value);
+                    setCatalog(null);
+                  }}
+                />
+              </label>
+            </div>
+            <button
+              className="button button-secondary instance-scan"
+              type="button"
+              disabled={
+                localActionBusy || !cliUrl.trim()
+              }
+              onClick={() => void handleScanServer()}
+            >
+              {catalogBusy ? (
+                <>
+                  <Spinner />
+                  正在读取目录
+                </>
+              ) : (
+                <>
+                  <RefreshIcon />
+                  扫描服务器整合包
+                </>
+              )}
+            </button>
+
+            {catalog && catalog.packs.length > 0 && (
+              <div className="pack-catalog" aria-label="服务器整合包目录">
+                {catalog.packs.map((entry) => (
+                  <div className="pack-catalog-row" key={entry.id}>
+                    <span className="pack-catalog-mark" aria-hidden="true">
+                      <PackageIcon />
+                    </span>
+                    <span className="pack-catalog-copy">
+                      <strong>{entry.name}</strong>
+                      <span>
+                        {entry.fileName} · {formatBytes(entry.size)}
+                      </span>
+                    </span>
+                    <button
+                      className="pack-catalog-action"
+                      type="button"
+                      disabled={localActionBusy}
+                      aria-label={`下载并选择 ${entry.name}`}
+                      onClick={() => void handleDownloadPack(entry)}
+                    >
+                      {downloadingId === entry.id ? (
+                        <>
+                          <Spinner />
+                          下载中
+                        </>
+                      ) : (
+                        "下载并选择"
+                      )}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="instance-local">
+            <div className="instance-section-label">
+              <div>
+                <strong>或使用本地整合包</strong>
+                <span>支持标准 Modrinth .mrpack</span>
+              </div>
+            </div>
+            <button
+              className={`pack-dropzone${dragActive ? " is-dragging" : ""}`}
+              type="button"
+              disabled={localActionBusy}
+              onClick={() => void handleChoosePack()}
+            >
+              <span className="pack-dropzone-icon" aria-hidden="true">
+                {packBusy ? <Spinner /> : <PackageIcon />}
+              </span>
+              <span>
+                <strong>
+                  {packBusy
+                    ? "正在识别整合包"
+                    : selectedPack
+                      ? "更换整合包"
+                      : "拖入 .mrpack，或点击选择"}
+                </strong>
+                <small>文件只会在创建实例时读取并安装</small>
+              </span>
+            </button>
+          </div>
+
+          {selectedPack && (
+            <div className="selected-pack">
+              <div className="selected-pack-head">
+                <div>
+                  <span>已选择整合包</span>
+                  <strong>
+                    {selectedPack.inspection.name}{" "}
+                    {selectedPack.inspection.version}
+                  </strong>
+                </div>
+                <button
+                  className="text-button"
+                  type="button"
+                  disabled={locked}
+                  onClick={() => setPackDialogOpen(true)}
+                >
+                  查看识别详情
+                </button>
+              </div>
+              <div className="selected-pack-meta">
+                <span>
+                  MC {selectedPack.inspection.gameVersion ?? "未声明"}
+                </span>
+                <span>{loaderLabel}</span>
+                <span>{selectedPack.inspection.fileCount} 个文件</span>
+                <span>
+                  {formatBytes(selectedPack.inspection.totalDownloadBytes)}
+                </span>
+                <span>{selectedPack.inspection.overrideCount} 个覆盖文件</span>
+              </div>
+            </div>
+          )}
+
+          <div className="instance-submit-row">
+            <button
+              className="button button-primary instance-create-submit"
+              type="button"
+              disabled={
+                localActionBusy ||
+                !selectedPack ||
+                !name.trim() ||
+                !server.trim()
+              }
+              onClick={() => void handleInstall()}
+            >
+              {installPending ? (
+                <>
+                  <Spinner />
+                  正在创建并安装
+                </>
+              ) : (
+                <>
+                  <DownloadIcon />
+                  创建实例并安装
+                </>
+              )}
+            </button>
+            <button
+              className="text-button instance-blank"
+              type="button"
+              disabled={localActionBusy || !name.trim() || !server.trim()}
+              onClick={handleCreateBlank}
+            >
+              仅创建空白实例
+            </button>
+          </div>
+
+          {installPending && (
+            <div className="instance-install-progress" role="status">
+              <Spinner />
+              <span>正在创建实例并安装整合包，请保持启动器开启</span>
+            </div>
+          )}
+        </section>
+
+        {visibleError && (
           <div className="instance-dialog-error" role="alert">
             <WarningIcon />
-            <span>{error}</span>
+            <span>{visibleError}</span>
           </div>
         )}
       </section>
+
+      {packDialogOpen && selectedPack && (
+        <PackDialog
+          inspection={selectedPack.inspection}
+          onClose={() => setPackDialogOpen(false)}
+        />
+      )}
     </div>
   );
+}
+
+function serverPackErrorMessage(reason: unknown): string {
+  const message = errorMessage(reason);
+  if (/401|403|鉴权|unauthor|forbidden/i.test(message)) {
+    return "鉴权失败，请检查访问密钥";
+  }
+  if (/404|not found|没有提供|目录不存在/i.test(message)) {
+    return "服务器 CLI 没有提供可用的整合包目录";
+  }
+  if (/connect|connection|timeout|timed out|网络|连接/i.test(message)) {
+    return "无法连接服务器 CLI，请检查地址与端口";
+  }
+  return message;
 }
 
 const FORMAT_LABELS: Record<PackFormat, string> = {
@@ -2073,8 +2425,7 @@ function PackDialog({
 
         <footer className="pack-dialog-footer">
           <p id="pack-dialog-description">
-            当前只完成包体识别，尚未安装到游戏实例。识别过程只读取 ZIP
-            清单，不执行包内文件。
+            确认创建实例后才会读取包内清单并安装客户端文件。识别和安装过程都不会执行包内程序。
           </p>
           <button
             className="button button-primary"

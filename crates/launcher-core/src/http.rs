@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
 use sha1::{Digest, Sha1};
-use sha2::Sha256;
+use sha2::{Sha256, Sha512};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -106,6 +106,22 @@ pub fn download_if_needed_sha256(
         url,
         destination,
         expected_sha256.map(|value| (HashAlgorithm::Sha256, value)),
+        expected_size,
+    )
+}
+
+pub fn download_if_needed_sha512(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    expected_sha512: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<bool> {
+    download_verified(
+        client,
+        url,
+        destination,
+        expected_sha512.map(|value| (HashAlgorithm::Sha512, value)),
         expected_size,
     )
 }
@@ -244,6 +260,7 @@ fn download_once(
 enum HashAlgorithm {
     Sha1,
     Sha256,
+    Sha512,
 }
 
 impl HashAlgorithm {
@@ -251,6 +268,7 @@ impl HashAlgorithm {
         match self {
             Self::Sha1 => "SHA-1",
             Self::Sha256 => "SHA-256",
+            Self::Sha512 => "SHA-512",
         }
     }
 }
@@ -258,6 +276,7 @@ impl HashAlgorithm {
 enum FileHasher {
     Sha1(Sha1),
     Sha256(Sha256),
+    Sha512(Sha512),
 }
 
 impl FileHasher {
@@ -265,6 +284,7 @@ impl FileHasher {
         match algorithm {
             HashAlgorithm::Sha1 => Self::Sha1(Sha1::new()),
             HashAlgorithm::Sha256 => Self::Sha256(Sha256::new()),
+            HashAlgorithm::Sha512 => Self::Sha512(Sha512::new()),
         }
     }
 
@@ -272,6 +292,7 @@ impl FileHasher {
         match self {
             Self::Sha1(hasher) => hasher.update(bytes),
             Self::Sha256(hasher) => hasher.update(bytes),
+            Self::Sha512(hasher) => hasher.update(bytes),
         }
     }
 
@@ -279,6 +300,7 @@ impl FileHasher {
         match self {
             Self::Sha1(hasher) => hex::encode(hasher.finalize()),
             Self::Sha256(hasher) => hex::encode(hasher.finalize()),
+            Self::Sha512(hasher) => hex::encode(hasher.finalize()),
         }
     }
 }

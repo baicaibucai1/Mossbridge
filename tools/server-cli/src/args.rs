@@ -21,6 +21,8 @@ pub struct ServeOptions {
     pub root: PathBuf,
     pub bind: String,
     pub port: u16,
+    pub packs_dir: Option<PathBuf>,
+    pub access_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -131,11 +133,17 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
     let mut root = None;
     let mut bind = "0.0.0.0".to_string();
     let mut port = 35384_u16;
+    let mut packs_dir = None;
+    let mut access_key = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
             "--root" => root = Some(PathBuf::from(value(arguments, &mut index, "--root")?)),
             "--bind" => bind = value(arguments, &mut index, "--bind")?,
+            "--packs-dir" => {
+                packs_dir = Some(PathBuf::from(value(arguments, &mut index, "--packs-dir")?))
+            }
+            "--access-key" => access_key = Some(value(arguments, &mut index, "--access-key")?),
             "--port" => {
                 let raw = value(arguments, &mut index, "--port")?;
                 port = raw
@@ -150,11 +158,31 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         }
         index += 1;
     }
+    if access_key.is_none() {
+        match std::env::var("MOSSBRIDGE_ACCESS_KEY") {
+            Ok(value) => access_key = Some(value),
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("MOSSBRIDGE_ACCESS_KEY must be valid UTF-8 text")
+            }
+        }
+    }
+    let access_key = access_key.map(normalize_access_key).transpose()?;
     Ok(ServeOptions {
         root: root.ok_or_else(|| anyhow::anyhow!("--root is required"))?,
         bind,
         port,
+        packs_dir,
+        access_key,
     })
+}
+
+fn normalize_access_key(value: String) -> Result<String> {
+    let value = value.trim().to_string();
+    if !(8..=512).contains(&value.len()) || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        bail!("access key must be 8-512 visible ASCII characters without whitespace");
+    }
+    Ok(value)
 }
 
 fn value(arguments: &[String], index: &mut usize, flag: &str) -> Result<String> {
@@ -184,7 +212,7 @@ pub fn help() -> &'static str {
 Usage:
   mossbridge-server build --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]
   mossbridge-server inspect --root <publish-dir> [--json]
-  mossbridge-server serve --root <publish-dir> [--bind 0.0.0.0] [--port 35384]
+  mossbridge-server serve --root <publish-dir> [--bind 0.0.0.0] [--port 35384] [--packs-dir <dir>] [--access-key <key>]
 
 Build options:
   --name <name>                 Server display name
@@ -193,5 +221,26 @@ Build options:
   --loader-version <version>    Loader version
   --links <file.json>           Map client paths to external HTTP(S) URLs
   --exclude <glob>              Exclude additional files; repeatable
+
+Serve options:
+  --packs-dir <dir>             Publish top-level .mrpack files as an authenticated catalog
+  --access-key <key>            Bearer token for the pack catalog; or MOSSBRIDGE_ACCESS_KEY
 "
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_access_key;
+
+    #[test]
+    fn validates_access_keys_as_http_bearer_tokens() {
+        assert_eq!(
+            normalize_access_key("  0123456789abcdef  ".to_string()).unwrap(),
+            "0123456789abcdef"
+        );
+        assert!(normalize_access_key("short".to_string()).is_err());
+        assert!(normalize_access_key("        ".to_string()).is_err());
+        assert!(normalize_access_key("密钥密钥密钥".to_string()).is_err());
+        assert!(normalize_access_key("valid-token\nnext".to_string()).is_err());
+    }
 }

@@ -1,11 +1,13 @@
+use crate::http;
 use anyhow::{Context, Result, bail};
-use mossbridge_protocol::validate_relative_path;
 pub use mossbridge_protocol::{LoaderKind, LoaderRef};
+use mossbridge_protocol::{MAX_CLIENT_FILE_BYTES, MAX_CLIENT_TOTAL_BYTES, validate_relative_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zip::ZipArchive;
 
 const MODRINTH_INDEX: &str = "modrinth.index.json";
@@ -104,11 +106,34 @@ impl PackDescriptor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackInstallReport {
+    pub installed_files: usize,
+    pub skipped_files: usize,
+    pub downloaded_bytes: u64,
+    pub override_files: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PackInstallProgress<'a> {
+    pub current: usize,
+    pub total: usize,
+    pub path: &'a str,
+}
+
 #[derive(Debug)]
 struct ArchiveEntry {
     name: String,
     size: u64,
     is_dir: bool,
+}
+
+#[derive(Debug)]
+struct InstallableOverride {
+    archive_name: String,
+    relative_path: String,
+    size: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -758,9 +783,312 @@ fn collect_overrides(entries: &[ArchiveEntry], root_prefix: &str) -> Result<Vec<
     Ok(overrides)
 }
 
+pub fn install_pack<F>(
+    pack_path: &Path,
+    game_root: &Path,
+    mut progress: F,
+) -> Result<PackInstallReport>
+where
+    F: FnMut(PackInstallProgress<'_>),
+{
+    let descriptor = inspect_pack(pack_path)?;
+    fs::create_dir_all(game_root)
+        .with_context(|| format!("创建游戏目录 {} 失败", game_root.display()))?;
+    let game_root = fs::canonicalize(game_root)
+        .with_context(|| format!("解析游戏目录 {} 失败", game_root.display()))?;
+    let overrides = scan_installable_overrides(pack_path)?;
+    let client_files = descriptor
+        .files
+        .iter()
+        .filter(|file| matches!(file.side, FileSide::Client | FileSide::Both))
+        .collect::<Vec<_>>();
+    validate_install_plan(&client_files, &overrides)?;
+    let total = client_files.len() + overrides.len();
+    let client = http::client()?;
+    let mut report = PackInstallReport::default();
+    let mut current = 0_usize;
+
+    for file in client_files {
+        current += 1;
+        progress(PackInstallProgress {
+            current,
+            total,
+            path: &file.path,
+        });
+        let destination = safe_destination(&game_root, &file.path)?;
+        let download_url = file
+            .downloads
+            .first()
+            .with_context(|| format!("整合包文件 {} 没有下载地址", file.path))?;
+        let changed = if let Some(sha512) = file.sha512.as_deref() {
+            http::download_if_needed_sha512(
+                &client,
+                download_url,
+                &destination,
+                Some(sha512),
+                Some(file.size),
+            )?
+        } else if let Some(sha1) = file.sha1.as_deref() {
+            http::download_if_needed(
+                &client,
+                download_url,
+                &destination,
+                Some(sha1),
+                Some(file.size),
+            )?
+        } else {
+            bail!("整合包文件 {} 缺少 SHA-1/SHA-512 校验值", file.path);
+        };
+        if changed {
+            report.installed_files += 1;
+            report.downloaded_bytes = report
+                .downloaded_bytes
+                .checked_add(file.size)
+                .context("整合包下载大小溢出")?;
+        } else {
+            report.skipped_files += 1;
+        }
+    }
+
+    if !overrides.is_empty() {
+        let file = File::open(pack_path)
+            .with_context(|| format!("无法打开整合包 {}", pack_path.display()))?;
+        let mut archive = ZipArchive::new(file)
+            .with_context(|| format!("无法读取 ZIP 结构 {}", pack_path.display()))?;
+        for override_entry in &overrides {
+            current += 1;
+            progress(PackInstallProgress {
+                current,
+                total,
+                path: &override_entry.relative_path,
+            });
+            let entry = archive
+                .by_name(&override_entry.archive_name)
+                .with_context(|| {
+                    format!("读取 overrides 条目 {} 失败", override_entry.archive_name)
+                })?;
+            let destination = safe_destination(&game_root, &override_entry.relative_path)?;
+            write_override_atomic(entry, &destination, override_entry.size)?;
+            report.override_files += 1;
+        }
+    }
+
+    Ok(report)
+}
+
+fn validate_install_plan(
+    client_files: &[&PackFile],
+    overrides: &[InstallableOverride],
+) -> Result<()> {
+    let mut total_bytes = 0_u64;
+    let mut paths = HashSet::new();
+
+    for file in client_files {
+        if file.sha1.is_none() && file.sha512.is_none() {
+            bail!("整合包文件 {} 缺少 SHA-1/SHA-512 校验值", file.path);
+        }
+        if file.size > MAX_CLIENT_FILE_BYTES {
+            bail!(
+                "整合包文件 {} 超过单文件大小上限：{} 字节",
+                file.path,
+                file.size
+            );
+        }
+        total_bytes = total_bytes
+            .checked_add(file.size)
+            .context("整合包文件总大小溢出")?;
+        if total_bytes > MAX_CLIENT_TOTAL_BYTES {
+            bail!("整合包客户端文件总大小超过安装上限");
+        }
+        paths.insert(file.path.to_lowercase());
+    }
+
+    for entry in overrides {
+        if entry.size > MAX_CLIENT_FILE_BYTES {
+            bail!(
+                "overrides 文件 {} 超过单文件大小上限：{} 字节",
+                entry.relative_path,
+                entry.size
+            );
+        }
+        total_bytes = total_bytes
+            .checked_add(entry.size)
+            .context("整合包安装总大小溢出")?;
+        if total_bytes > MAX_CLIENT_TOTAL_BYTES {
+            bail!("整合包安装总大小超过上限");
+        }
+        paths.insert(entry.relative_path.to_lowercase());
+    }
+
+    for path in &paths {
+        for (index, _) in path.match_indices('/') {
+            if paths.contains(&path[..index]) {
+                bail!("整合包安装路径同时作为文件和目录：{path}");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn scan_installable_overrides(pack_path: &Path) -> Result<Vec<InstallableOverride>> {
+    preflight_archive(pack_path)?;
+    let file =
+        File::open(pack_path).with_context(|| format!("无法打开整合包 {}", pack_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .with_context(|| format!("无法读取 ZIP 结构 {}", pack_path.display()))?;
+    let entries = scan_archive_entries(&mut archive)?;
+    let manifest_path = find_modrinth_manifest(&entries)?;
+    let root_prefix = manifest_path
+        .strip_suffix(MODRINTH_INDEX)
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let mut seen = HashSet::new();
+    let mut overrides = Vec::new();
+
+    for entry in entries.iter().filter(|entry| !entry.is_dir) {
+        for directory in ["overrides", "client-overrides"] {
+            let prefix = if root_prefix.is_empty() {
+                format!("{directory}/")
+            } else {
+                format!("{root_prefix}/{directory}/")
+            };
+            let Some(relative) = entry.name.strip_prefix(&prefix) else {
+                continue;
+            };
+
+            validate_relative_path(relative, "overrides 路径", false)?;
+            if !seen.insert(relative.to_lowercase()) {
+                bail!("overrides 包含大小写冲突或重复路径：{relative}");
+            }
+            overrides.push(InstallableOverride {
+                archive_name: entry.name.clone(),
+                relative_path: relative.to_string(),
+                size: entry.size,
+            });
+            break;
+        }
+    }
+
+    Ok(overrides)
+}
+
+fn safe_destination(root: &Path, relative: &str) -> Result<PathBuf> {
+    let mut segments = Vec::new();
+    for component in Path::new(relative).components() {
+        let std::path::Component::Normal(segment) = component else {
+            bail!("安装路径不是安全的相对路径：{relative}");
+        };
+        segments.push(segment.to_os_string());
+    }
+    if segments.is_empty() {
+        bail!("安装路径为空");
+    }
+
+    let mut destination = root.to_path_buf();
+    for (index, segment) in segments.iter().enumerate() {
+        destination.push(segment);
+        if index + 1 == segments.len() {
+            break;
+        }
+        match fs::symlink_metadata(&destination) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    bail!("安装路径包含符号链接：{}", destination.display());
+                }
+                if !metadata.is_dir() {
+                    bail!("安装路径中的父级不是目录：{}", destination.display());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&destination)
+                    .with_context(|| format!("创建安装目录 {} 失败", destination.display()))?;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("检查安装路径 {} 失败", destination.display()));
+            }
+        }
+    }
+
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("安装目标是符号链接：{}", destination.display());
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            bail!("安装目标是目录：{}", destination.display());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("检查安装目标 {} 失败", destination.display()));
+        }
+    }
+
+    Ok(destination)
+}
+
+static OVERRIDE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_override_atomic<R: Read>(entry: R, destination: &Path, expected_size: u64) -> Result<()> {
+    let parent = destination
+        .parent()
+        .with_context(|| format!("安装目标没有父目录：{}", destination.display()))?;
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("override");
+    let sequence = OVERRIDE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".{file_name}.mossbridge-{}-{sequence}.part",
+        std::process::id()
+    ));
+
+    let result = (|| -> Result<()> {
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .with_context(|| format!("创建临时文件 {} 失败", temporary.display()))?;
+        let limit = expected_size
+            .checked_add(1)
+            .context("overrides 文件大小溢出")?;
+        let mut limited = entry.take(limit);
+        let written = std::io::copy(&mut limited, &mut output)
+            .with_context(|| format!("解压 overrides 文件 {} 失败", destination.display()))?;
+        if written != expected_size {
+            bail!(
+                "overrides 文件 {} 大小不一致：期望 {expected_size}，实际 {written}",
+                destination.display()
+            );
+        }
+        output.flush()?;
+        if destination.exists() {
+            fs::remove_file(destination)
+                .with_context(|| format!("替换 overrides 文件 {} 失败", destination.display()))?;
+        }
+        fs::rename(&temporary, destination).with_context(|| {
+            format!(
+                "移动 overrides 文件 {} 到 {} 失败",
+                temporary.display(),
+                destination.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FileSide, LoaderKind, PackFormat, inspect_pack, validate_relative_path};
+    use super::{
+        FileSide, LoaderKind, PackFormat, inspect_pack, install_pack, validate_relative_path,
+    };
     use serde_json::{Value, json};
     use std::fs::{self, File};
     use std::io::Write;
@@ -776,6 +1104,17 @@ mod tests {
             .as_nanos();
         std::env::temp_dir().join(format!(
             "mossbridge-{label}-{}-{unique}.mrpack",
+            std::process::id()
+        ))
+    }
+
+    fn temporary_game_root(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after the Unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "mossbridge-game-{label}-{}-{unique}",
             std::process::id()
         ))
     }
@@ -893,6 +1232,12 @@ mod tests {
                 "neoforge": "21.1.268"
             }
         })
+    }
+
+    fn install_manifest() -> Value {
+        let mut manifest = minimal_manifest();
+        manifest["files"] = json!([]);
+        manifest
     }
 
     #[test]
@@ -1075,5 +1420,160 @@ mod tests {
         };
 
         assert_eq!(descriptor.total_download_bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn installs_client_overrides_and_reports_progress() {
+        let pack = temporary_pack("install-overrides");
+        let game_root = temporary_game_root("install-overrides");
+        write_pack(
+            &pack,
+            &install_manifest(),
+            &[
+                ("overrides/config/example.toml", b"enabled = true"),
+                ("client-overrides/resourcepacks/client.zip", b"pack"),
+            ],
+        );
+        let mut progress = Vec::new();
+
+        let report = install_pack(&pack, &game_root, |entry| {
+            progress.push(entry.path.to_string());
+        })
+        .expect("install pack");
+
+        assert_eq!(report.installed_files, 0);
+        assert_eq!(report.skipped_files, 0);
+        assert_eq!(report.override_files, 2);
+        assert_eq!(progress.len(), 2);
+        assert_eq!(
+            fs::read_to_string(game_root.join("config/example.toml"))
+                .expect("read installed override"),
+            "enabled = true"
+        );
+        assert!(game_root.join("resourcepacks/client.zip").is_file());
+
+        fs::remove_file(pack).expect("remove test pack");
+        fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
+    fn installs_wrapped_pack_and_skips_server_overrides() {
+        let pack = temporary_pack("install-wrapped");
+        let game_root = temporary_game_root("install-wrapped");
+        let file = File::create(&pack).expect("create test pack");
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        writer
+            .start_file("Wrapped/modrinth.index.json", options)
+            .expect("start manifest");
+        writer
+            .write_all(
+                serde_json::to_string(&install_manifest())
+                    .expect("serialize manifest")
+                    .as_bytes(),
+            )
+            .expect("write manifest");
+        writer
+            .start_file("Wrapped/overrides/config/example.toml", options)
+            .expect("start override");
+        writer.write_all(b"enabled = true").expect("write override");
+        writer
+            .start_file("Wrapped/server-overrides/secret.toml", options)
+            .expect("start server override");
+        writer
+            .write_all(b"server only")
+            .expect("write server override");
+        writer.finish().expect("finish test pack");
+
+        let report = install_pack(&pack, &game_root, |_| {}).expect("install wrapped pack");
+
+        assert_eq!(report.override_files, 1);
+        assert!(game_root.join("config/example.toml").is_file());
+        assert!(!game_root.join("secret.toml").exists());
+
+        fs::remove_file(pack).expect("remove test pack");
+        fs::remove_dir_all(game_root).expect("remove game root");
+    }
+
+    #[test]
+    fn rejects_unsafe_override_paths_without_writing_outside_the_game_root() {
+        let pack = temporary_pack("install-unsafe");
+        let game_root = temporary_game_root("install-unsafe");
+        write_pack(
+            &pack,
+            &install_manifest(),
+            &[("overrides/../escape.txt", b"nope")],
+        );
+
+        let error = install_pack(&pack, &game_root, |_| {}).expect_err("reject unsafe override");
+
+        assert!(format!("{error:#}").contains("非法路径段"));
+        assert!(!game_root.join("escape.txt").exists());
+        assert!(
+            !game_root
+                .parent()
+                .expect("parent")
+                .join("escape.txt")
+                .exists()
+        );
+
+        fs::remove_file(pack).expect("remove test pack");
+        if game_root.exists() {
+            fs::remove_dir_all(game_root).expect("remove game root");
+        }
+    }
+
+    #[test]
+    fn rejects_remote_files_without_a_cryptographic_hash() {
+        let pack = temporary_pack("install-no-hash");
+        let game_root = temporary_game_root("install-no-hash");
+        let mut manifest = minimal_manifest();
+        manifest["files"][0]["hashes"] = json!({});
+        write_pack(&pack, &manifest, &[]);
+
+        let error = install_pack(&pack, &game_root, |_| {}).expect_err("reject unhashed file");
+
+        assert!(format!("{error:#}").contains("缺少 SHA-1/SHA-512"));
+
+        fs::remove_file(pack).expect("remove test pack");
+        if game_root.exists() {
+            fs::remove_dir_all(game_root).expect("remove game root");
+        }
+    }
+
+    #[test]
+    fn rejects_paths_that_are_both_files_and_directories() {
+        let pack = temporary_pack("install-path-collision");
+        let game_root = temporary_game_root("install-path-collision");
+        write_pack(
+            &pack,
+            &minimal_manifest(),
+            &[("overrides/mods/example.jar/nested.toml", b"collision")],
+        );
+
+        let error = install_pack(&pack, &game_root, |_| {}).expect_err("reject path collision");
+
+        assert!(format!("{error:#}").contains("同时作为文件和目录"));
+
+        fs::remove_file(pack).expect("remove test pack");
+        if game_root.exists() {
+            fs::remove_dir_all(game_root).expect("remove game root");
+        }
+    }
+
+    #[test]
+    fn reports_empty_installation_without_remote_or_override_files() {
+        let pack = temporary_pack("install-empty");
+        let game_root = temporary_game_root("install-empty");
+        write_pack(&pack, &install_manifest(), &[]);
+
+        let report = install_pack(&pack, &game_root, |_| {}).expect("install empty pack");
+
+        assert_eq!(report, super::PackInstallReport::default());
+        assert!(game_root.is_dir());
+
+        fs::remove_file(pack).expect("remove test pack");
+        fs::remove_dir_all(game_root).expect("remove game root");
     }
 }

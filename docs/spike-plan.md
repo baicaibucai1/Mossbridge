@@ -15,7 +15,7 @@
   - 已修复：相对游戏目录与 Java 工作目录叠加导致的嵌套目录问题
 - S0 Tauri 构建链：已完成（2026-12-08）
   - Tauri 2 + React 19 + Vite 8 可构建、启动并生成 NSIS 安装包
-  - 安装包实测约 4.65 MiB，安装到当前用户并稳定打开窗口
+  - NSIS 安装包实测约 5.0 MiB，安装到当前用户并可启动
   - Tauri command 已向页面返回 Java、数据目录和版本状态
 - S2 Java 检测：部分完成（2026-12-08）
   - 支持 `MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、`JAVA_HOME`、`PATH`、开发 `.tools` 和受管 runtime 目录
@@ -24,10 +24,11 @@
   - 尚未实现 Java 运行时自动下载、注册表扫描和常见安装路径发现
 - S3 包体识别：部分完成（2026-12-08）
   - 已支持 Modrinth `.mrpack`：读取 ZIP 中央目录与 `modrinth.index.json`，还原名称、版本、Minecraft、加载器、文件、下载源和 overrides
-  - 已接入桌面 UI 文件选择与识别结果对话框；识别阶段不解压、不执行包内文件
+  - 已接入实例管理 UI，可从服务端 CLI 下载或直接拖入 `.mrpack`，创建独立实例并安装客户端文件与 overrides
+  - 识别阶段不解压、不执行包内文件；安装阶段也不会执行包内程序
   - 已校验路径穿越、大小写冲突/重复路径、符号链接、Windows 保留设备名、无效下载协议和哈希格式
   - CLI：`target\debug\launcher-cli.exe pack inspect <file.mrpack>`
-  - 尚未实现 CurseForge、MultiMC/Prism、完全 zip 识别以及安装计划执行
+  - 尚未实现 CurseForge、MultiMC/Prism、完全 zip 识别以及加载器运行时安装
 - S6 Tauri 薄壳：进行中（2026-12-08）
   - 首页、设置、运行记录、准备与启动按钮已接入
   - `launcher://stage` 与 `launcher://exited` 事件已接通
@@ -36,7 +37,7 @@
 - 已知边界：
   - 当前仅验证离线用户名启动，尚未接入微软登录
   - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
-  - 当前桌面端为单实例目录，后续迁移到 `instances/<id>/minecraft`
+  - 当前桌面端已支持独立实例目录；版本、运行库和资源文件仍共用
   - 安装版不会打包完整 JRE，Java 自动安装尚未实现
 - 下一步：Java 自动安装，随后执行 Modrinth 安装计划并补齐其他包体格式
 

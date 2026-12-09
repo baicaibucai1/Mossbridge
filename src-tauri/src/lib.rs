@@ -1,5 +1,6 @@
 mod commands;
 mod instances;
+mod pack_portal;
 
 use std::sync::{
     Arc, RwLock,
@@ -69,6 +70,13 @@ impl AppState {
             .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
             .update_server(server)
     }
+
+    pub(crate) fn remove_instance(&self, id: &str, fallback_active: &str) -> anyhow::Result<()> {
+        self.instances
+            .write()
+            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
+            .remove(id, fallback_active)
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -104,8 +112,8 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                if let Err(error) = window.minimize() {
-                    log::warn!("could not minimize launcher window: {error}");
+                if let Err(error) = window.hide() {
+                    log::warn!("could not hide launcher window: {error}");
                 }
             }
         })
@@ -119,6 +127,9 @@ pub fn run() {
             commands::check_server_sync,
             commands::apply_server_sync,
             commands::inspect_pack_file,
+            pack_portal::list_server_packs,
+            pack_portal::download_server_pack,
+            pack_portal::install_pack_instance,
             commands::prepare_game,
             commands::launch_game
         ])
@@ -137,7 +148,14 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                if app.state::<AppState>().busy.load(Ordering::Acquire) {
+                    log::warn!("quit requested while a launcher task is still running");
+                    show_main_window(app);
+                } else {
+                    app.exit(0);
+                }
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

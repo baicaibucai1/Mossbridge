@@ -171,16 +171,20 @@ pub async fn inspect_pack_file(path: String) -> Result<PackInspection, String> {
         return Err("整合包路径为空".to_string());
     }
 
+    tauri::async_runtime::spawn_blocking(move || inspect_pack_for_display(&path))
+        .await
+        .map_err(|error| format!("整合包识别任务失败: {error}"))?
+        .map_err(|error| format!("整合包识别失败: {error:#}"))
+}
+
+pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result<PackInspection> {
     let display_path = path.to_string_lossy().into_owned();
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("未命名整合包")
         .to_string();
-    let descriptor = tauri::async_runtime::spawn_blocking(move || inspect_pack(&path))
-        .await
-        .map_err(|error| format!("整合包识别任务失败: {error}"))?
-        .map_err(|error| format!("整合包识别失败: {error:#}"))?;
+    let descriptor = inspect_pack(path)?;
 
     log::info!(
         "inspected modpack {}: format={:?}, files={}, overrides={}",
@@ -437,7 +441,7 @@ pub async fn launch_game(
     }
 }
 
-fn emit_stage(app: &AppHandle, stage: &str, message: impl Into<String>, level: &str) {
+pub(crate) fn emit_stage(app: &AppHandle, stage: &str, message: impl Into<String>, level: &str) {
     let _ = app.emit(
         "launcher://stage",
         StagePayload {

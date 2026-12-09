@@ -5,12 +5,15 @@ use std::collections::HashSet;
 use url::Url;
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const PACK_CATALOG_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MANIFEST_FILES: usize = 20_000;
+pub const MAX_PACK_CATALOG_ENTRIES: usize = 64;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_PATH_SEGMENTS: usize = 64;
 pub const MAX_URL_BYTES: usize = 8 * 1024;
 pub const MAX_CLIENT_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const MAX_CLIENT_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub const MAX_PACK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +75,26 @@ pub struct ServerManifest {
     pub files: Vec<ServerFile>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackCatalog {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub server: Option<String>,
+    pub packs: Vec<PackCatalogEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub file_name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub download_url: String,
+}
+
 pub fn validate_manifest(manifest: &ServerManifest, manifest_url: &str) -> Result<()> {
     if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         bail!(
@@ -117,6 +140,73 @@ pub fn validate_manifest(manifest: &ServerManifest, manifest_url: &str) -> Resul
     for file in &manifest.files {
         validate_download_url(manifest_url, &file.url, &file.path)?;
     }
+    Ok(())
+}
+
+pub fn validate_pack_catalog(catalog: &PackCatalog, catalog_url: &str) -> Result<()> {
+    if catalog.schema_version != PACK_CATALOG_SCHEMA_VERSION {
+        bail!(
+            "unsupported pack catalog schema version {}",
+            catalog.schema_version
+        );
+    }
+    if catalog.packs.len() > MAX_PACK_CATALOG_ENTRIES {
+        bail!(
+            "pack catalog contains too many entries: {} (max {MAX_PACK_CATALOG_ENTRIES})",
+            catalog.packs.len()
+        );
+    }
+    if let Some(server) = &catalog.server {
+        if server.trim().is_empty() || server.len() > 255 {
+            bail!("pack catalog server address is invalid");
+        }
+        if server.chars().any(char::is_control) {
+            bail!("pack catalog server address contains control characters");
+        }
+    }
+
+    let base = Url::parse(catalog_url).context("invalid pack catalog URL")?;
+    validate_http_url(&base, "pack catalog")?;
+
+    let mut ids = HashSet::with_capacity(catalog.packs.len());
+    let mut file_names = HashSet::with_capacity(catalog.packs.len());
+    for pack in &catalog.packs {
+        if pack.id.len() < 16
+            || pack.id.len() > 64
+            || !pack.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("invalid pack catalog id {:?}", pack.id);
+        }
+        if !ids.insert(pack.id.to_ascii_lowercase()) {
+            bail!("duplicate pack catalog id {:?}", pack.id);
+        }
+
+        if pack.name.trim().is_empty() || pack.name.len() > 200 {
+            bail!("invalid pack name for {:?}", pack.id);
+        }
+        if pack.name.chars().any(|character| character.is_control()) {
+            bail!("pack name contains control characters for {:?}", pack.id);
+        }
+
+        validate_relative_path(&pack.file_name, "pack fileName", false)
+            .with_context(|| format!("invalid fileName for {:?}", pack.id))?;
+        if pack.file_name.len() > 255 || !pack.file_name.to_ascii_lowercase().ends_with(".mrpack") {
+            bail!("pack fileName must end with .mrpack: {:?}", pack.file_name);
+        }
+        if !file_names.insert(pack.file_name.to_ascii_lowercase()) {
+            bail!("duplicate pack fileName {:?}", pack.file_name);
+        }
+
+        if pack.size == 0 || pack.size > MAX_PACK_BYTES {
+            bail!("invalid pack size for {:?}", pack.id);
+        }
+        if pack.sha256.len() != 64 || !pack.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("invalid SHA-256 for pack {:?}", pack.id);
+        }
+
+        validate_same_origin_url(&base, &pack.download_url, &pack.id)?;
+    }
+
     Ok(())
 }
 
@@ -217,6 +307,21 @@ fn validate_http_url(url: &Url, path: &str) -> Result<()> {
         .is_some_and(|authority| authority.contains('@'));
     if !url.username().is_empty() || authority_has_credentials {
         bail!("download URL for {path} must not contain credentials");
+    }
+    Ok(())
+}
+
+fn validate_same_origin_url(base: &Url, raw_url: &str, pack_id: &str) -> Result<()> {
+    validate_url_text(raw_url, pack_id)?;
+    let url = base
+        .join(raw_url)
+        .with_context(|| format!("invalid download URL for pack {pack_id}"))?;
+    validate_http_url(&url, pack_id)?;
+    if url.scheme() != base.scheme()
+        || url.host_str() != base.host_str()
+        || url.port_or_known_default() != base.port_or_known_default()
+    {
+        bail!("pack download URL must use the catalog origin for {pack_id}");
     }
     Ok(())
 }

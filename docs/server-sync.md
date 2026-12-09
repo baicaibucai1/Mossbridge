@@ -192,7 +192,45 @@ cargo test -p mossbridge-protocol -p mossbridge-server
 
 详细部署说明见 [`tools/server-cli/README.md`](../tools/server-cli/README.md)。
 
-## 7. 当前边界
+## 7. 实例创建整合包目录（可选）
+
+实例管理允许用户填写服务端 CLI 地址和访问密钥。CLI 可以额外提供一个 `.mrpack` 目录，供客户端选择并下载：
+
+```text
+GET /v1/packs
+GET /v1/packs/<id>/download
+Authorization: Bearer <访问密钥>
+```
+
+目录响应格式：
+
+```json
+{
+  "schemaVersion": 1,
+  "server": "play.example.com:25565",
+  "packs": [
+    {
+      "id": "0123456789abcdef",
+      "name": "Rhyme MC",
+      "fileName": "Rhyme.mrpack",
+      "size": 16952,
+      "sha256": "<64-char SHA-256>",
+      "downloadUrl": "/v1/packs/0123456789abcdef/download"
+    }
+  ]
+}
+```
+
+- 未配置访问密钥时接口可匿名读取；配置后两个接口都必须携带 Bearer 密钥。
+- 下载地址必须与目录接口同 scheme、host 和 port，客户端不会把密钥发给第三方域名。
+- 客户端会下载 `.mrpack`、校验大小与 SHA-256，再进入整合包识别与安装流程。
+- 目录在服务启动时扫描，新建或替换整合包后需要重启 CLI 服务。
+- 服务端只发布 `--packs-dir` 顶层的普通 `.mrpack` 文件，符号链接会被忽略。
+- `--packs-dir` 必须位于发布目录之外；静态路由只公开清单、内容寻址文件和 well-known 清单，避免绕过 Bearer 鉴权读取整合包。
+
+完整参数见 [`tools/server-cli/README.md`](../tools/server-cli/README.md)。
+
+## 8. 当前边界
 
 - 还没有清单签名；HTTPS 和“服务器地址必须匹配”是当前主要信任边界。
 - 当前只更新清单列出的文件，不删除清单之外的额外文件。

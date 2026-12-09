@@ -114,6 +114,49 @@ https://<server>:<game-port + 1>/manifest.json
 
 例如游戏地址是 `mc3.rhymc.com:35383`，发布服务就应监听 `35384`。也可以把清单反向代理到 `https://<server>/.well-known/mossbridge.json`。
 
+## 发布整合包目录
+
+实例管理可以从服务端 CLI 获取 `.mrpack` 整合包目录。把一个或多个 `.mrpack` 文件放在单独目录的顶层，然后启用目录接口：
+
+```powershell
+target\release\mossbridge-server.exe serve `
+  --root D:\MossbridgeUpdate `
+  --packs-dir D:\MossbridgePacks `
+  --bind 0.0.0.0 `
+  --port 35384
+```
+
+访问密钥建议通过环境变量提供，避免出现在 shell 历史和进程参数中：
+
+```powershell
+$env:MOSSBRIDGE_ACCESS_KEY = "<至少 8 位的访问密钥>"
+target\release\mossbridge-server.exe serve --root D:\MossbridgeUpdate --packs-dir D:\MossbridgePacks --port 35384
+```
+
+也可以显式传入 `--access-key`，但只建议在临时联调时使用。服务启动日志只显示鉴权是否启用，不会打印密钥。
+
+访问密钥必须是 8–512 位可见 ASCII 字符；服务本身只提供 HTTP，公网部署必须在前面配置 HTTPS 反向代理，否则 Bearer 密钥会以明文经过网络。
+
+接口：
+
+- `GET /v1/packs`：返回整合包目录 JSON。
+- `GET /v1/packs/<id>/download`：下载对应的 `.mrpack`。
+- `HEAD` 与 `GET` 行为一致，但不返回响应体。
+
+配置了访问密钥后，这两个接口必须携带：
+
+```text
+Authorization: Bearer <访问密钥>
+```
+
+`healthz`、`manifest.json` 和 `files/` 仍然公开，以兼容现有客户端同步协议。整合包目录只接受与目录接口同 scheme、host 和 port 的下载地址，避免 Bearer 密钥被转发到第三方站点。
+
+目录在服务启动时扫描一次，只读取 `--packs-dir` 顶层的普通 `.mrpack` 文件；符号链接、子目录和非 `.mrpack` 文件会被忽略。新增或替换整合包后需要重启服务才能刷新目录。目录为空时接口仍返回有效空列表。
+
+目录条目包含 `id`、`name`、`fileName`、`size`、`sha256` 和 `downloadUrl`。`id` 由文件名稳定生成，整合包内容更新不会改变 `id`；客户端下载后会校验目录给出的 SHA-256。
+
+`--packs-dir` 必须位于 `--root` 发布目录之外，否则服务会拒绝启动，防止整合包通过静态文件路由绕过 Bearer 鉴权。静态文件路由只公开 `manifest.json`、`files/` 和 `.well-known/mossbridge.json`。
+
 健康检查：
 
 ```text

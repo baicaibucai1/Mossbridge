@@ -187,10 +187,12 @@ impl InstanceManager {
             name,
             server,
         };
+        let previous_active = self.store.active_id.clone();
         self.store.instances.push(record);
         self.store.active_id = id;
         if let Err(error) = self.persist() {
             self.store.instances.pop();
+            self.store.active_id = previous_active;
             let _ = fs::remove_dir_all(&root);
             return Err(error);
         }
@@ -209,6 +211,48 @@ impl InstanceManager {
         record.server = server;
         self.persist()?;
         self.active_view()
+    }
+
+    pub fn remove(&mut self, id: &str, fallback_active: &str) -> Result<()> {
+        let id = id.trim();
+        if id == DEFAULT_INSTANCE_ID {
+            bail!("默认实例不能删除");
+        }
+        let index = self
+            .store
+            .instances
+            .iter()
+            .position(|instance| instance.id == id)
+            .with_context(|| format!("实例不存在：{id}"))?;
+        let root = self.game_root_for(id);
+        let removed = self.store.instances.remove(index);
+        let previous_active = self.store.active_id.clone();
+        if previous_active == id {
+            self.store.active_id = self
+                .store
+                .instances
+                .iter()
+                .find(|instance| instance.id == fallback_active)
+                .or_else(|| self.store.instances.first())
+                .map(|instance| instance.id.clone())
+                .context("实例列表中已没有可用的实例")?;
+        }
+
+        if let Err(error) = self.persist() {
+            self.store.instances.insert(index, removed);
+            self.store.active_id = previous_active;
+            return Err(error);
+        }
+
+        if let Err(error) = fs::remove_dir_all(&root)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!(
+                "could not remove rolled-back instance directory {}: {error}",
+                root.display()
+            );
+        }
+        Ok(())
     }
 
     fn normalize(&mut self, default_server: &str) -> Result<()> {
