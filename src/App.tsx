@@ -1922,7 +1922,7 @@ function InstanceDialog({
 
   const inspectAndSelect = useCallback(
     async (path: string) => {
-      if (localActionBusy || !path.toLowerCase().endsWith(".mrpack")) {
+      if (localActionBusy || !isPackFilePath(path)) {
         return;
       }
 
@@ -1967,13 +1967,11 @@ function InstanceDialog({
         }
         if (event.payload.type === "drop") {
           setDragActive(false);
-          const path = event.payload.paths.find((candidate) =>
-            candidate.toLowerCase().endsWith(".mrpack"),
-          );
+          const path = event.payload.paths.find(isPackFilePath);
           if (path) {
             acceptPackPathRef.current(path);
           } else {
-            setLocalError("请拖入 .mrpack 格式的 Modrinth 整合包");
+            setLocalError("请拖入 .mrpack 或 .zip 格式的整合包");
           }
         }
       })
@@ -2074,7 +2072,13 @@ function InstanceDialog({
   const handleInstall = async () => {
     const trimmedName = name.trim();
     const trimmedServer = server.trim();
-    if (localActionBusy || !selectedPack || !trimmedName || !trimmedServer) {
+    if (
+      localActionBusy ||
+      !selectedPack ||
+      !selectedPack.inspection.installSupported ||
+      !trimmedName ||
+      !trimmedServer
+    ) {
       return;
     }
 
@@ -2094,10 +2098,8 @@ function InstanceDialog({
     }
   };
 
-  const loaderLabel = selectedPack?.inspection.loader
-    ? `${LOADER_LABELS[selectedPack.inspection.loader.kind]} ${
-        selectedPack.inspection.loader.version
-      }`
+  const loaderLabel = selectedPack
+    ? packLoaderLabel(selectedPack.inspection)
     : "Vanilla";
   const visibleError = localError ?? error;
 
@@ -2120,7 +2122,9 @@ function InstanceDialog({
           <div>
             <span className="instance-dialog-kicker">GAME INSTANCES</span>
             <h2 id="instance-dialog-title">实例管理</h2>
-            <p>从服务器获取整合包，或拖入本地 .mrpack 创建独立实例。</p>
+            <p>
+              从服务器获取整合包，或拖入本地 .mrpack / .zip 创建独立实例。
+            </p>
           </div>
           <button
             ref={closeButtonRef}
@@ -2308,7 +2312,7 @@ function InstanceDialog({
             <div className="instance-section-label">
               <div>
                 <strong>或使用本地整合包</strong>
-                <span>支持标准 Modrinth .mrpack</span>
+                <span>支持 Modrinth、CurseForge 与完整实例 ZIP</span>
               </div>
             </div>
             <button
@@ -2326,9 +2330,9 @@ function InstanceDialog({
                     ? "正在识别整合包"
                     : selectedPack
                       ? "更换整合包"
-                      : "拖入 .mrpack，或点击选择"}
+                      : "拖入 .mrpack / .zip，或点击选择"}
                 </strong>
-                <small>文件只会在创建实例时读取并安装</small>
+                <small>文件只会被读取识别，不会执行包内程序</small>
               </span>
             </button>
           </div>
@@ -2357,12 +2361,38 @@ function InstanceDialog({
                   MC {selectedPack.inspection.gameVersion ?? "未声明"}
                 </span>
                 <span>{loaderLabel}</span>
-                <span>{selectedPack.inspection.fileCount} 个文件</span>
-                <span>
-                  {formatBytes(selectedPack.inspection.totalDownloadBytes)}
-                </span>
+                {selectedPack.inspection.format === "modrinth" ? (
+                  <>
+                    <span>{selectedPack.inspection.fileCount} 个文件</span>
+                    <span>
+                      {formatBytes(selectedPack.inspection.totalDownloadBytes)}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span>{FORMAT_LABELS[selectedPack.inspection.format]}</span>
+                    <span>
+                      {selectedPack.inspection.embeddedFileCount} 个包内文件
+                    </span>
+                    <span>
+                      {formatBytes(selectedPack.inspection.embeddedBytes)}
+                    </span>
+                  </>
+                )}
+                {selectedPack.inspection.packageCount > 0 && (
+                  <span>{selectedPack.inspection.packageCount} 个文件引用</span>
+                )}
                 <span>{selectedPack.inspection.overrideCount} 个覆盖文件</span>
               </div>
+              {!selectedPack.inspection.installSupported && (
+                <div className="selected-pack-blocked">
+                  <WarningIcon />
+                  <span>
+                    {selectedPack.inspection.installBlockedReason ??
+                      "当前格式仅支持识别"}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -2373,6 +2403,7 @@ function InstanceDialog({
               disabled={
                 localActionBusy ||
                 !selectedPack ||
+                !selectedPack.inspection.installSupported ||
                 !name.trim() ||
                 !server.trim()
               }
@@ -2437,11 +2468,50 @@ function serverPackErrorMessage(reason: unknown): string {
   if (/connect|connection|timeout|timed out|网络|连接/i.test(message)) {
     return "无法连接服务器 CLI，请检查地址与端口";
   }
+  if (/pack fileName|must end with \.mrpack/i.test(message)) {
+    return "服务器 CLI 目录目前只接受 .mrpack；本地 .zip 可直接拖入识别";
+  }
   return message;
+}
+
+function isPackFilePath(path: string): boolean {
+  const lower = path.toLowerCase();
+  return lower.endsWith(".mrpack") || lower.endsWith(".zip");
+}
+
+function packLoaderLabel(inspection: PackInspection): string {
+  if (inspection.loader) {
+    return `${LOADER_LABELS[inspection.loader.kind]} ${inspection.loader.version}`;
+  }
+  if (inspection.missing.includes("loader")) {
+    return "加载器未识别";
+  }
+  return "Vanilla";
+}
+
+function missingPackFieldLabel(item: string): string {
+  switch (item) {
+    case "dependencies.minecraft":
+    case "minecraftVersion":
+      return "Minecraft 版本";
+    case "loader":
+      return "加载器";
+    case "packVersion":
+      return "整合包版本";
+    case "name":
+      return "整合包名称";
+    case "minecraft.libraries":
+      return "额外运行库";
+    default:
+      return item;
+  }
 }
 
 const FORMAT_LABELS: Record<PackFormat, string> = {
   modrinth: "Modrinth .mrpack",
+  curseForge: "CurseForge 整合包",
+  multiMc: "MultiMC / Prism 实例",
+  completeZip: "完整实例 ZIP",
 };
 
 function PackDialog({
@@ -2471,13 +2541,28 @@ function PackDialog({
     };
   }, [onClose]);
 
-  const loader = inspection.loader
-    ? `${LOADER_LABELS[inspection.loader.kind]} ${inspection.loader.version}`
-    : "Vanilla";
+  const loader = packLoaderLabel(inspection);
   const confidence = Math.round(inspection.confidence * 100);
-  const missing = inspection.missing.map((item) =>
-    item === "dependencies.minecraft" ? "Minecraft 版本" : item,
-  );
+  const missing = inspection.missing.map(missingPackFieldLabel);
+  const partial = confidence < 80 || missing.length > 0;
+  const isModrinth = inspection.format === "modrinth";
+  const hasEmbedded = inspection.embeddedFileCount > 0;
+  const topContent = inspection.content.slice(0, 8);
+  const hosts = inspection.downloadHosts;
+  const hostLabel =
+    hosts.length > 4
+      ? `${hosts.slice(0, 4).join(", ")} 等 ${hosts.length} 个`
+      : hosts.join(", ");
+  const sourceLabel = isModrinth
+    ? "下载源"
+    : inspection.format === "curseForge"
+      ? "文件引用"
+      : "内容来源";
+  const sourceValue = isModrinth
+    ? hostLabel || "无远程下载"
+    : inspection.format === "curseForge"
+      ? "CurseForge projectID / fileID"
+      : "ZIP 包内文件";
 
   return (
     <div
@@ -2516,9 +2601,9 @@ function PackDialog({
           </button>
         </header>
 
-        <div className="pack-confidence">
+        <div className={`pack-confidence${partial ? " is-partial" : ""}`}>
           <span className="pack-confidence-mark" />
-          已识别
+          {partial ? "部分识别" : "已识别"}
           <span>{confidence}% 置信度</span>
         </div>
 
@@ -2528,34 +2613,79 @@ function PackDialog({
             value={inspection.gameVersion ?? "未声明"}
           />
           <PackMetric label="加载器" value={loader} />
-          <PackMetric
-            label="远程文件"
-            value={`${inspection.fileCount} 个 · ${formatBytes(
-              inspection.totalDownloadBytes,
-            )}`}
-          />
-          <PackMetric
-            label="客户端可用"
-            value={`${inspection.clientFileCount} / ${inspection.fileCount}`}
-          />
-          <PackMetric
-            label="哈希校验"
-            value={`${inspection.hashedFileCount} / ${inspection.fileCount}`}
-          />
+          {isModrinth && (
+            <>
+              <PackMetric
+                label="远程文件"
+                value={`${inspection.fileCount} 个 · ${formatBytes(
+                  inspection.totalDownloadBytes,
+                )}`}
+              />
+              <PackMetric
+                label="客户端可用"
+                value={`${inspection.clientFileCount} / ${inspection.fileCount}`}
+              />
+              <PackMetric
+                label="哈希校验"
+                value={`${inspection.hashedFileCount} / ${inspection.fileCount}`}
+              />
+            </>
+          )}
+          {inspection.format === "curseForge" && (
+            <PackMetric
+              label="CurseForge 引用"
+              value={`${inspection.packageCount} 个`}
+            />
+          )}
+          {hasEmbedded && (
+            <PackMetric
+              label="包内文件"
+              value={`${inspection.embeddedFileCount} 个 · ${formatBytes(
+                inspection.embeddedBytes,
+              )}`}
+            />
+          )}
           <PackMetric
             label="覆盖文件"
             value={`${inspection.overrideCount} 个`}
           />
         </dl>
 
+        {topContent.length > 0 && (
+          <div className="pack-content-row">
+            <span>包内内容</span>
+            <div className="pack-content-chips">
+              {topContent.map((group) => (
+                <span key={group.path} title={formatBytes(group.bytes)}>
+                  {group.path}
+                  <strong>{group.fileCount}</strong>
+                </span>
+              ))}
+              {inspection.content.length > topContent.length && (
+                <span>
+                  +{inspection.content.length - topContent.length} 项
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="pack-source-row">
-          <span>下载源</span>
-          <strong title={inspection.downloadHosts.join(", ")}>
-            {inspection.downloadHosts.length > 0
-              ? inspection.downloadHosts.join(", ")
-              : "无远程下载"}
+          <span>{sourceLabel}</span>
+          <strong title={isModrinth ? hosts.join(", ") : sourceValue}>
+            {sourceValue}
           </strong>
         </div>
+
+        {!inspection.installSupported && (
+          <div className="pack-install-blocked">
+            <WarningIcon />
+            <span>
+              {inspection.installBlockedReason ??
+                "当前格式仅支持识别，尚未接入安装流程。"}
+            </span>
+          </div>
+        )}
 
         {missing.length > 0 && (
           <div className="pack-missing">
@@ -2580,7 +2710,9 @@ function PackDialog({
 
         <footer className="pack-dialog-footer">
           <p id="pack-dialog-description">
-            确认创建实例后才会读取包内清单并安装客户端文件。识别和安装过程都不会执行包内程序。
+            {inspection.installSupported
+              ? "确认创建实例后才会读取包内清单并安装客户端文件。识别和安装过程都不会执行包内程序。"
+              : "当前版本只读取并展示包内清单，不会解压、执行或写入实例文件。"}
           </p>
           <button
             className="button button-primary"

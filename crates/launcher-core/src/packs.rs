@@ -3,7 +3,8 @@ use anyhow::{Context, Result, bail};
 pub use mossbridge_protocol::{LoaderKind, LoaderRef};
 use mossbridge_protocol::{MAX_CLIENT_FILE_BYTES, MAX_CLIENT_TOTAL_BYTES, validate_relative_path};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -11,8 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zip::ZipArchive;
 
 const MODRINTH_INDEX: &str = "modrinth.index.json";
+const CURSEFORGE_MANIFEST: &str = "manifest.json";
+const MULTIMC_MANIFEST: &str = "mmc-pack.json";
+const MULTIMC_INSTANCE: &str = "instance.cfg";
 const MAX_ARCHIVE_ENTRIES: usize = 50_000;
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_VERSION_PROFILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_INSTANCE_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_VERSION_PROFILES: usize = 128;
 const MAX_PACK_FILES: usize = 20_000;
 const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ENTRY_NAME_BYTES: usize = 4 * 1024;
@@ -25,6 +32,20 @@ const CENTRAL_DIRECTORY_SIGNATURE: u32 = 0x0201_4b50;
 #[serde(rename_all = "camelCase")]
 pub enum PackFormat {
     Modrinth,
+    CurseForge,
+    MultiMc,
+    CompleteZip,
+}
+
+impl PackFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Modrinth => "Modrinth .mrpack",
+            Self::CurseForge => "CurseForge 整合包",
+            Self::MultiMc => "MultiMC / Prism 实例",
+            Self::CompleteZip => "完整实例 ZIP",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -56,6 +77,22 @@ pub struct PackOverride {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PackPackage {
+    pub project_id: u64,
+    pub file_id: u64,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackContent {
+    pub path: String,
+    pub file_count: usize,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PackDescriptor {
     pub format: PackFormat,
     pub name: String,
@@ -64,6 +101,10 @@ pub struct PackDescriptor {
     pub loader: Option<LoaderRef>,
     pub files: Vec<PackFile>,
     pub overrides: Vec<PackOverride>,
+    pub packages: Vec<PackPackage>,
+    pub content: Vec<PackContent>,
+    pub embedded_file_count: usize,
+    pub embedded_bytes: u64,
     pub confidence: f32,
     pub evidence: Vec<String>,
     pub missing: Vec<String>,
@@ -169,6 +210,186 @@ struct ModrinthEnv {
     server: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct ManifestLocation {
+    path: String,
+    root: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurseForgeManifest {
+    manifest_type: String,
+    manifest_version: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    version: String,
+    minecraft: CurseForgeMinecraft,
+    #[serde(default)]
+    files: Vec<CurseForgeFile>,
+    #[serde(default)]
+    overrides: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurseForgeMinecraft {
+    version: String,
+    #[serde(default)]
+    mod_loaders: Vec<CurseForgeLoader>,
+    #[serde(default)]
+    libraries: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurseForgeLoader {
+    id: String,
+    #[serde(default)]
+    primary: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CurseForgeFile {
+    #[serde(rename = "projectID")]
+    project_id: u64,
+    #[serde(rename = "fileID")]
+    file_id: u64,
+    #[serde(default = "default_true")]
+    required: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MultiMcPack {
+    #[serde(default = "default_multimc_format")]
+    format_version: u32,
+    #[serde(default)]
+    components: Vec<MultiMcComponent>,
+}
+
+fn default_multimc_format() -> u32 {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+struct MultiMcComponent {
+    uid: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    important: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionProfile {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    inherits_from: Option<String>,
+    #[serde(rename = "type", default)]
+    _kind: Option<String>,
+    #[serde(default)]
+    libraries: Vec<VersionLibrary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VersionLibrary {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Default)]
+struct ArchiveIndex {
+    files: HashMap<String, u64>,
+    dirs: HashSet<String>,
+    top_level_dirs: Vec<String>,
+}
+
+impl ArchiveIndex {
+    fn new(entries: &[ArchiveEntry]) -> Self {
+        let mut index = Self::default();
+        let mut top_level = BTreeSet::new();
+
+        for entry in entries {
+            if is_archive_junk(&entry.name) {
+                continue;
+            }
+
+            let normalized = entry.name.to_lowercase();
+            if entry.is_dir {
+                let directory = normalized.trim_end_matches('/');
+                add_directory_prefixes(&mut index.dirs, directory);
+            } else {
+                index.files.insert(normalized.clone(), entry.size);
+                if let Some((parent, _)) = normalized.rsplit_once('/') {
+                    add_directory_prefixes(&mut index.dirs, parent);
+                }
+            }
+
+            if let Some((top, _)) = entry.name.split_once('/') {
+                top_level.insert(top.to_string());
+            }
+        }
+
+        index.top_level_dirs = top_level.into_iter().collect();
+        index
+    }
+
+    fn has_dir(&self, root: &str, relative: &str) -> bool {
+        self.dirs.contains(&join_lower(root, relative))
+    }
+
+    fn has_file(&self, root: &str, relative: &str) -> bool {
+        self.files.contains_key(&join_lower(root, relative))
+    }
+}
+
+fn add_directory_prefixes(dirs: &mut HashSet<String>, path: &str) {
+    let mut current = String::new();
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(segment);
+        dirs.insert(current.clone());
+    }
+}
+
+fn join_lower(root: &str, relative: &str) -> String {
+    if root.is_empty() {
+        relative.to_lowercase()
+    } else {
+        format!("{}/{}", root.to_lowercase(), relative.to_lowercase())
+    }
+}
+
+fn is_archive_junk(name: &str) -> bool {
+    name.split('/')
+        .any(|segment| segment.eq_ignore_ascii_case("__MACOSX"))
+        || name
+            .rsplit('/')
+            .next()
+            .is_some_and(|file| file.eq_ignore_ascii_case(".DS_Store"))
+}
+
+#[derive(Clone, Debug)]
+struct LayoutCandidate {
+    root: String,
+    score: u32,
+    anchors: usize,
+    markers: Vec<&'static str>,
+}
+
 pub fn inspect_pack(path: &Path) -> Result<PackDescriptor> {
     preflight_archive(path)?;
     let file = File::open(path).with_context(|| format!("无法打开整合包 {}", path.display()))?;
@@ -184,12 +405,38 @@ pub fn inspect_pack(path: &Path) -> Result<PackDescriptor> {
     }
 
     let entries = scan_archive_entries(&mut archive)?;
-    let manifest_path = find_modrinth_manifest(&entries)?;
-    let root_prefix = manifest_path
-        .strip_suffix(MODRINTH_INDEX)
-        .unwrap_or_default()
-        .trim_end_matches('/');
-    let index = read_modrinth_index(&mut archive, &manifest_path)?;
+    let index = ArchiveIndex::new(&entries);
+
+    let modrinth = single_rooted_manifest(&entries, MODRINTH_INDEX)?;
+    let multimc = single_rooted_manifest(&entries, MULTIMC_MANIFEST)?;
+    let curseforge = load_curseforge_manifests(&mut archive, &entries)?;
+
+    let signature_count = usize::from(modrinth.is_some())
+        + usize::from(!curseforge.is_empty())
+        + usize::from(multimc.is_some());
+    if signature_count > 1 {
+        bail!("压缩包同时包含多种整合包清单，无法确定有效格式");
+    }
+
+    if let Some(location) = modrinth {
+        return parse_modrinth_pack(&mut archive, &entries, &location);
+    }
+    if let Some((location, manifest)) = curseforge.into_iter().next() {
+        return parse_curseforge_pack(&entries, path, &location, manifest);
+    }
+    if let Some(location) = multimc {
+        return parse_multimc_pack(&mut archive, &entries, &index, path, &location);
+    }
+
+    parse_complete_zip(&mut archive, &entries, &index, path)
+}
+
+fn parse_modrinth_pack(
+    archive: &mut ZipArchive<File>,
+    entries: &[ArchiveEntry],
+    location: &ManifestLocation,
+) -> Result<PackDescriptor> {
+    let index = read_modrinth_index(archive, &location.path)?;
 
     if index.format_version != 1 {
         bail!(
@@ -213,7 +460,7 @@ pub fn inspect_pack(path: &Path) -> Result<PackDescriptor> {
     let mut warnings = Vec::new();
     let mut missing = Vec::new();
     let files = parse_pack_files(index.files, &mut warnings)?;
-    let overrides = collect_overrides(&entries, root_prefix)?;
+    let overrides = collect_overrides(entries, &location.root)?;
     let (game_version, loader) =
         resolve_dependencies(&index.dependencies, &mut warnings, &mut missing)?;
 
@@ -222,7 +469,7 @@ pub fn inspect_pack(path: &Path) -> Result<PackDescriptor> {
     }
 
     let mut evidence = vec![
-        format!("发现 {manifest_path}"),
+        format!("发现 {}", location.path),
         "formatVersion = 1".to_string(),
         "game = minecraft".to_string(),
     ];
@@ -249,11 +496,1024 @@ pub fn inspect_pack(path: &Path) -> Result<PackDescriptor> {
         loader,
         files,
         overrides,
-        confidence: confidence.clamp(0.5, 1.0),
+        packages: Vec::new(),
+        content: Vec::new(),
+        embedded_file_count: 0,
+        embedded_bytes: 0,
+        confidence: confidence.clamp(0.2, 1.0),
         evidence,
         missing,
         warnings,
     })
+}
+
+fn load_curseforge_manifests(
+    archive: &mut ZipArchive<File>,
+    entries: &[ArchiveEntry],
+) -> Result<Vec<(ManifestLocation, CurseForgeManifest)>> {
+    let mut manifests = Vec::new();
+    for location in rooted_manifest_locations(entries, CURSEFORGE_MANIFEST) {
+        if let Some(manifest) = read_curseforge_manifest(archive, &location)? {
+            manifests.push((location, manifest));
+        }
+    }
+
+    if manifests.len() > 1 {
+        bail!("压缩包包含多个 CurseForge {CURSEFORGE_MANIFEST}，无法确定有效清单");
+    }
+    Ok(manifests)
+}
+
+fn read_curseforge_manifest(
+    archive: &mut ZipArchive<File>,
+    location: &ManifestLocation,
+) -> Result<Option<CurseForgeManifest>> {
+    let value: Value =
+        read_json_entry(archive, &location.path, MAX_MANIFEST_BYTES, &location.path)?;
+    let Some(object) = value.as_object() else {
+        return Ok(None);
+    };
+
+    let manifest_type = object.get("manifestType").and_then(Value::as_str);
+    let looks_like_curseforge = manifest_type.is_some()
+        || object.get("manifestVersion").is_some()
+        || (object.get("minecraft").is_some() && object.get("files").is_some());
+    if !looks_like_curseforge {
+        return Ok(None);
+    }
+    if let Some(kind) = manifest_type
+        && kind != "minecraftModpack"
+    {
+        bail!(
+            "{} 的 manifestType 为 {kind}，不是 CurseForge 整合包",
+            location.path
+        );
+    }
+
+    let manifest = serde_json::from_value(value)
+        .with_context(|| format!("{} 不是有效的 CurseForge 清单", location.path))?;
+    Ok(Some(manifest))
+}
+
+fn parse_curseforge_pack(
+    entries: &[ArchiveEntry],
+    path: &Path,
+    location: &ManifestLocation,
+    manifest: CurseForgeManifest,
+) -> Result<PackDescriptor> {
+    if manifest.manifest_type != "minecraftModpack" {
+        bail!("{} 的 manifestType 不是 minecraftModpack", location.path);
+    }
+    if manifest.manifest_version != 1 {
+        bail!(
+            "不支持的 CurseForge manifestVersion {}，当前仅支持 1",
+            manifest.manifest_version
+        );
+    }
+
+    let minecraft_version = manifest.minecraft.version.trim();
+    if minecraft_version.is_empty() {
+        bail!("CurseForge 清单缺少 minecraft.version");
+    }
+    let minecraft_version = minecraft_version.to_string();
+
+    let mut warnings = Vec::new();
+    let mut missing = Vec::new();
+    let loader_count = manifest.minecraft.mod_loaders.len();
+    let primary_count = manifest
+        .minecraft
+        .mod_loaders
+        .iter()
+        .filter(|loader| loader.primary)
+        .count();
+    let loader = if loader_count == 0 {
+        warnings.push("CurseForge 清单未声明加载器，按 Vanilla 处理".to_string());
+        None
+    } else {
+        let selected = match (primary_count, loader_count) {
+            (1, _) => manifest
+                .minecraft
+                .mod_loaders
+                .iter()
+                .find(|loader| loader.primary)
+                .expect("primary loader should exist"),
+            (0, 1) => &manifest.minecraft.mod_loaders[0],
+            (0, _) => bail!("CurseForge 清单声明了多个加载器但没有 primary，无法确定启动环境"),
+            _ => bail!("CurseForge 清单声明了多个 primary 加载器，无法确定启动环境"),
+        };
+        let id = selected.id.trim();
+        if id.is_empty() {
+            bail!("CurseForge 加载器 ID 为空");
+        }
+        let loader = parse_loader_id(id, Some(&minecraft_version))?;
+        if !selected.primary {
+            warnings.push("唯一加载器没有标注 primary，已按默认加载器处理".to_string());
+        }
+        if loader_count > 1 {
+            warnings.push(format!(
+                "清单声明了 {loader_count} 个加载器，使用 primary 项 {}",
+                selected.id
+            ));
+        }
+        Some(loader)
+    };
+
+    if !manifest.minecraft.libraries.is_empty() {
+        warnings.push(format!(
+            "清单声明了 {} 个额外 minecraft.libraries，当前仅识别",
+            manifest.minecraft.libraries.len()
+        ));
+        missing.push("minecraft.libraries".to_string());
+    }
+
+    if manifest.files.len() > MAX_PACK_FILES {
+        bail!(
+            "CurseForge 清单包含 {} 个文件引用，超过识别上限 {}",
+            manifest.files.len(),
+            MAX_PACK_FILES
+        );
+    }
+
+    let mut packages = Vec::with_capacity(manifest.files.len());
+    let mut projects = HashSet::new();
+    let mut files = HashSet::new();
+    let mut optional = 0_usize;
+    for file in manifest.files {
+        if file.project_id == 0 || file.file_id == 0 {
+            bail!("CurseForge 清单包含无效的 projectID/fileID");
+        }
+        if !projects.insert(file.project_id) {
+            bail!("CurseForge 清单包含重复 projectID {}", file.project_id);
+        }
+        if !files.insert(file.file_id) {
+            bail!("CurseForge 清单包含重复 fileID {}", file.file_id);
+        }
+        if !file.required {
+            optional += 1;
+        }
+        packages.push(PackPackage {
+            project_id: file.project_id,
+            file_id: file.file_id,
+            required: file.required,
+        });
+    }
+    if optional > 0 {
+        warnings.push(format!(
+            "{optional} 个 CurseForge 文件为可选依赖，当前仅识别"
+        ));
+    }
+
+    let overrides_dir = match manifest.overrides.as_deref() {
+        None => "overrides".to_string(),
+        Some(value) => {
+            let value = value.trim().trim_matches('/');
+            if value.is_empty() {
+                bail!("CurseForge overrides 目录为空");
+            }
+            validate_relative_path(value, "CurseForge overrides 目录", false)?;
+            value.to_string()
+        }
+    };
+    let overrides = collect_overrides_in(entries, &location.root, &overrides_dir)?;
+
+    let name = if manifest.name.trim().is_empty() {
+        missing.push("name".to_string());
+        archive_name(path, &location.root)
+    } else {
+        manifest.name.trim().to_string()
+    };
+    let version = if manifest.version.trim().is_empty() {
+        missing.push("packVersion".to_string());
+        "未标注".to_string()
+    } else {
+        manifest.version.trim().to_string()
+    };
+
+    warnings.push(
+        "CurseForge 清单只提供 projectID/fileID，文件解析与下载尚未接入，当前仅支持识别"
+            .to_string(),
+    );
+
+    let mut evidence = vec![
+        format!("发现 {}", location.path),
+        "manifestType = minecraftModpack".to_string(),
+        "manifestVersion = 1".to_string(),
+        format!("minecraft.version = {minecraft_version}"),
+    ];
+    if let Some(loader) = &loader {
+        evidence.push(format!("modLoaders = {:?} {}", loader.kind, loader.version));
+    }
+    if !packages.is_empty() {
+        evidence.push(format!(
+            "发现 {} 个 CurseForge projectID/fileID 引用",
+            packages.len()
+        ));
+    }
+    if !overrides.is_empty() {
+        evidence.push(format!(
+            "发现 {} 个 {overrides_dir} 覆盖文件",
+            overrides.len()
+        ));
+    }
+
+    let mut confidence = 0.95_f32 - missing.len() as f32 * 0.1;
+    if !warnings.is_empty() {
+        confidence -= 0.03;
+    }
+
+    Ok(PackDescriptor {
+        format: PackFormat::CurseForge,
+        name,
+        version,
+        game_version: Some(minecraft_version),
+        loader,
+        files: Vec::new(),
+        overrides,
+        packages,
+        content: Vec::new(),
+        embedded_file_count: 0,
+        embedded_bytes: 0,
+        confidence: confidence.clamp(0.3, 1.0),
+        evidence,
+        missing,
+        warnings,
+    })
+}
+
+fn parse_multimc_pack(
+    archive: &mut ZipArchive<File>,
+    entries: &[ArchiveEntry],
+    index: &ArchiveIndex,
+    path: &Path,
+    location: &ManifestLocation,
+) -> Result<PackDescriptor> {
+    let pack: MultiMcPack =
+        read_json_entry(archive, &location.path, MAX_MANIFEST_BYTES, &location.path)?;
+    if pack.format_version != 1 {
+        bail!(
+            "不支持的 MultiMC formatVersion {}，当前仅支持 1",
+            pack.format_version
+        );
+    }
+    if pack.components.is_empty() {
+        bail!("{} 没有 components", location.path);
+    }
+
+    let mut game_version = None;
+    let mut loaders = Vec::new();
+    let mut unknown_components = Vec::new();
+    for component in &pack.components {
+        let uid = component.uid.trim().to_ascii_lowercase();
+        let version = component.version.trim();
+        match uid.as_str() {
+            "net.minecraft" => {
+                if version.is_empty() {
+                    bail!("MultiMC net.minecraft 组件缺少版本号");
+                }
+                if game_version.replace(version.to_string()).is_some() {
+                    bail!("MultiMC 实例包含多个 net.minecraft 组件");
+                }
+            }
+            "net.neoforged" => loaders.push(LoaderRef {
+                kind: LoaderKind::NeoForge,
+                version: version.to_string(),
+            }),
+            "net.minecraftforge" => loaders.push(LoaderRef {
+                kind: LoaderKind::Forge,
+                version: version.to_string(),
+            }),
+            "net.fabricmc.fabric-loader" => loaders.push(LoaderRef {
+                kind: LoaderKind::Fabric,
+                version: version.to_string(),
+            }),
+            "org.quiltmc.quilt-loader" => loaders.push(LoaderRef {
+                kind: LoaderKind::Quilt,
+                version: version.to_string(),
+            }),
+            _ if component.important => unknown_components.push(component.uid.clone()),
+            _ => {}
+        }
+    }
+
+    let game_version = game_version.context("MultiMC 实例缺少 net.minecraft 组件")?;
+    if loaders.len() > 1 {
+        bail!("MultiMC 实例包含多个加载器组件，无法确定启动环境");
+    }
+    if loaders.iter().any(|loader| loader.version.is_empty()) {
+        bail!("MultiMC 加载器组件缺少版本号");
+    }
+    let loader = loaders.into_iter().next();
+
+    let has_instance = entries.iter().any(|entry| {
+        !entry.is_dir
+            && entry
+                .name
+                .eq_ignore_ascii_case(&join_display(&location.root, MULTIMC_INSTANCE))
+    });
+    let has_minecraft = index.has_dir(&location.root, "minecraft");
+    let has_dot_minecraft = index.has_dir(&location.root, ".minecraft");
+    if has_minecraft && has_dot_minecraft {
+        bail!("MultiMC 实例同时包含 minecraft 和 .minecraft，无法确定游戏目录");
+    }
+    let embedded_root = if has_minecraft {
+        join_display(&location.root, "minecraft")
+    } else if has_dot_minecraft {
+        join_display(&location.root, ".minecraft")
+    } else {
+        location.root.clone()
+    };
+    let (content, embedded_file_count, embedded_bytes) = summarize_content(entries, &embedded_root);
+
+    let name = read_instance_name(archive, &location.root)?
+        .unwrap_or_else(|| archive_name(path, &location.root));
+    let mut warnings = Vec::new();
+    let mut missing = vec!["packVersion".to_string()];
+    if !has_instance {
+        warnings.push("缺少 instance.cfg，可能不是完整的 MultiMC / Prism 实例".to_string());
+    }
+    if loader.is_none() {
+        missing.push("loader".to_string());
+        warnings.push("mmc-pack.json 未声明加载器组件，按 Vanilla 处理".to_string());
+    }
+    if !unknown_components.is_empty() {
+        warnings.push(format!(
+            "存在未识别的 MultiMC 组件：{}",
+            unknown_components.join(", ")
+        ));
+    }
+    warnings.push("MultiMC / Prism 实例当前仅支持识别，尚未接入导入流程".to_string());
+
+    let mut evidence = vec![
+        format!("发现 {}", location.path),
+        format!("formatVersion = {}", pack.format_version),
+        format!("net.minecraft = {game_version}"),
+        format!("包内 {embedded_file_count} 个文件，共 {embedded_bytes} 字节"),
+    ];
+    if let Some(loader) = &loader {
+        evidence.push(format!("加载器组件 = {:?} {}", loader.kind, loader.version));
+    }
+
+    let mut confidence = 0.9_f32;
+    if loader.is_none() {
+        confidence -= 0.15;
+    }
+    if !has_instance {
+        confidence -= 0.05;
+    }
+    if !warnings.is_empty() {
+        confidence -= 0.03;
+    }
+
+    Ok(PackDescriptor {
+        format: PackFormat::MultiMc,
+        name,
+        version: "未标注".to_string(),
+        game_version: Some(game_version),
+        loader,
+        files: Vec::new(),
+        overrides: Vec::new(),
+        packages: Vec::new(),
+        content,
+        embedded_file_count,
+        embedded_bytes,
+        confidence: confidence.clamp(0.3, 1.0),
+        evidence,
+        missing,
+        warnings,
+    })
+}
+
+fn parse_complete_zip(
+    archive: &mut ZipArchive<File>,
+    entries: &[ArchiveEntry],
+    index: &ArchiveIndex,
+    path: &Path,
+) -> Result<PackDescriptor> {
+    if looks_like_server_directory(index, "") {
+        bail!("这是 Minecraft 服务端目录，不是客户端整合包");
+    }
+    let Some(layout) = detect_layout(index)? else {
+        bail!(
+            "无法识别为 Minecraft 整合包：未发现 Modrinth、CurseForge、MultiMC 清单或可导入的游戏目录"
+        );
+    };
+    if looks_like_server_directory(index, &layout.root) {
+        bail!("这是 Minecraft 服务端目录，不是客户端整合包");
+    }
+
+    let (content, embedded_file_count, embedded_bytes) = summarize_content(entries, &layout.root);
+    if embedded_file_count == 0 {
+        bail!("整合包中没有可导入的文件");
+    }
+
+    let mut warnings = Vec::new();
+    let mut missing = vec!["packVersion".to_string()];
+    let (game_version, loader, profile_count, vanilla_confirmed) =
+        infer_complete_zip_metadata(archive, entries, index, &layout.root, &mut warnings);
+    if game_version.is_none() {
+        missing.push("minecraftVersion".to_string());
+    }
+    if loader.is_none() && !vanilla_confirmed {
+        missing.push("loader".to_string());
+    }
+    warnings.push("完整实例 ZIP 当前仅支持识别，尚未接入导入流程".to_string());
+
+    let mut evidence = vec![
+        format!("发现完整游戏目录特征：{}", layout.markers.join(", ")),
+        format!("包内 {embedded_file_count} 个文件，共 {embedded_bytes} 字节"),
+    ];
+    if !layout.root.is_empty() {
+        evidence.push(format!("已剥离顶层目录 {}", layout.root));
+    }
+    if profile_count > 0 {
+        evidence.push(format!(
+            "发现 {profile_count} 个 versions/<id>/<id>.json 版本清单"
+        ));
+    }
+    if let Some(game_version) = &game_version {
+        evidence.push(format!("推断 Minecraft 版本 = {game_version}"));
+    }
+    if let Some(loader) = &loader {
+        evidence.push(format!("推断加载器 = {:?} {}", loader.kind, loader.version));
+    } else if vanilla_confirmed {
+        evidence.push("版本清单未声明加载器，按 Vanilla 处理".to_string());
+    }
+
+    let mut confidence = 0.5_f32;
+    if game_version.is_some() {
+        confidence += 0.2;
+    } else {
+        confidence -= 0.15;
+    }
+    if loader.is_some() {
+        confidence += 0.15;
+    } else if !vanilla_confirmed {
+        confidence -= 0.15;
+    }
+    if profile_count > 0 {
+        confidence += 0.05;
+    }
+    if !warnings.is_empty() {
+        confidence -= 0.03;
+    }
+
+    Ok(PackDescriptor {
+        format: PackFormat::CompleteZip,
+        name: archive_name(path, &layout.root),
+        version: "未标注".to_string(),
+        game_version,
+        loader,
+        files: Vec::new(),
+        overrides: Vec::new(),
+        packages: Vec::new(),
+        content,
+        embedded_file_count,
+        embedded_bytes,
+        confidence: confidence.clamp(0.2, 0.95),
+        evidence,
+        missing,
+        warnings,
+    })
+}
+
+fn infer_complete_zip_metadata(
+    archive: &mut ZipArchive<File>,
+    entries: &[ArchiveEntry],
+    index: &ArchiveIndex,
+    root: &str,
+    warnings: &mut Vec<String>,
+) -> (Option<String>, Option<LoaderRef>, usize, bool) {
+    let profiles = collect_version_profiles(archive, entries, root, warnings);
+    let mut game_versions = BTreeSet::new();
+    let mut loader_map = BTreeMap::new();
+
+    for (directory, profile) in &profiles {
+        let (game_version, loader) = infer_version_profile(profile, directory);
+        if let Some(game_version) = game_version {
+            game_versions.insert(game_version);
+        }
+        if let Some(loader) = loader {
+            loader_map.insert(format!("{:?}:{}", loader.kind, loader.version), loader);
+        }
+    }
+
+    let game_version = if game_versions.len() == 1 {
+        game_versions.into_iter().next()
+    } else {
+        if game_versions.len() > 1 {
+            warnings.push(format!(
+                "发现多个 Minecraft 版本：{}",
+                game_versions.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        None
+    };
+
+    let loader_count = loader_map.len();
+    let mut loader_values = loader_map.into_values();
+    let loader = if loader_count == 1 {
+        loader_values.next()
+    } else {
+        None
+    };
+
+    if loader_count > 1 {
+        warnings.push("发现多个加载器版本，需要用户确认".to_string());
+    }
+    if profiles.is_empty() {
+        warnings.push("未找到 versions/<id>/<id>.json，无法推断版本和加载器".to_string());
+    } else if loader_count == 0 {
+        if index.has_dir(root, "mods") {
+            warnings.push("版本清单未声明加载器，但存在 mods 目录，加载器需要确认".to_string());
+        } else {
+            warnings.push("版本清单未声明加载器，且没有 mods 目录，按 Vanilla 处理".to_string());
+        }
+    }
+
+    let vanilla_confirmed =
+        !profiles.is_empty() && loader_count == 0 && !index.has_dir(root, "mods");
+    (game_version, loader, profiles.len(), vanilla_confirmed)
+}
+
+fn collect_version_profiles(
+    archive: &mut ZipArchive<File>,
+    entries: &[ArchiveEntry],
+    root: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<(String, VersionProfile)> {
+    let mut profiles = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| !entry.is_dir && !is_archive_junk(&entry.name))
+    {
+        let Some(relative) = strip_layout_root(&entry.name, root) else {
+            continue;
+        };
+        let mut parts = relative.split('/');
+        let Some(versions) = parts.next() else {
+            continue;
+        };
+        if !versions.eq_ignore_ascii_case("versions") {
+            continue;
+        }
+        let Some(directory) = parts.next() else {
+            continue;
+        };
+        let Some(file) = parts.next() else {
+            continue;
+        };
+        if parts.next().is_some() || !file.eq_ignore_ascii_case(&format!("{directory}.json")) {
+            continue;
+        }
+        if profiles.len() >= MAX_VERSION_PROFILES {
+            warnings.push(format!(
+                "版本清单超过 {MAX_VERSION_PROFILES} 个，后续已跳过"
+            ));
+            break;
+        }
+        if entry.size > MAX_VERSION_PROFILE_BYTES {
+            warnings.push(format!("版本 JSON {} 超过识别上限，已跳过", entry.name));
+            continue;
+        }
+
+        match read_json_entry::<VersionProfile>(
+            archive,
+            &entry.name,
+            MAX_VERSION_PROFILE_BYTES,
+            "版本 JSON",
+        ) {
+            Ok(profile) => {
+                if !profile.id.trim().is_empty()
+                    && !profile.id.trim().eq_ignore_ascii_case(directory)
+                {
+                    warnings.push(format!(
+                        "版本 JSON id {} 与目录名 {} 不一致",
+                        profile.id, directory
+                    ));
+                }
+                profiles.push((directory.to_string(), profile));
+            }
+            Err(error) => warnings.push(format!("无法解析版本 JSON {}：{error:#}", entry.name)),
+        }
+    }
+    profiles
+}
+
+fn infer_version_profile(
+    profile: &VersionProfile,
+    directory: &str,
+) -> (Option<String>, Option<LoaderRef>) {
+    let id = if profile.id.trim().is_empty() {
+        directory
+    } else {
+        profile.id.trim()
+    };
+    let game_version = profile
+        .inherits_from
+        .as_deref()
+        .filter(|value| is_minecraft_version(value))
+        .map(str::to_string)
+        .or_else(|| is_minecraft_version(id).then(|| id.to_string()))
+        .or_else(|| find_minecraft_version_in(id));
+    let loader = loader_from_libraries(&profile.libraries).or_else(|| loader_from_profile_id(id));
+    (game_version, loader)
+}
+
+fn loader_from_libraries(libraries: &[VersionLibrary]) -> Option<LoaderRef> {
+    for library in libraries {
+        let mut parts = library.name.split(':');
+        let Some(group) = parts.next() else {
+            continue;
+        };
+        let Some(artifact) = parts.next() else {
+            continue;
+        };
+        let Some(version) = parts.next() else {
+            continue;
+        };
+        let version = version.trim();
+        if version.is_empty() {
+            continue;
+        }
+        let kind = match (
+            group.to_ascii_lowercase().as_str(),
+            artifact.to_ascii_lowercase().as_str(),
+        ) {
+            ("net.neoforged", "forge" | "neoforge") => LoaderKind::NeoForge,
+            ("net.minecraftforge", "forge" | "fmlloader") => LoaderKind::Forge,
+            ("net.fabricmc", "fabric-loader") => LoaderKind::Fabric,
+            ("org.quiltmc", "quilt-loader") => LoaderKind::Quilt,
+            _ => continue,
+        };
+        return Some(LoaderRef {
+            kind,
+            version: version.to_string(),
+        });
+    }
+    None
+}
+
+fn loader_from_profile_id(id: &str) -> Option<LoaderRef> {
+    let lower = id.to_ascii_lowercase();
+    let (marker, kind) = if lower.contains("neoforge") {
+        ("neoforge", LoaderKind::NeoForge)
+    } else if lower.contains("quilt-loader") {
+        ("quilt-loader", LoaderKind::Quilt)
+    } else if lower.contains("fabric-loader") {
+        ("fabric-loader", LoaderKind::Fabric)
+    } else if lower.contains("forge") {
+        ("forge", LoaderKind::Forge)
+    } else if lower.contains("quilt") {
+        ("quilt", LoaderKind::Quilt)
+    } else if lower.contains("fabric") {
+        ("fabric", LoaderKind::Fabric)
+    } else {
+        return None;
+    };
+
+    let index = lower.find(marker)?;
+    let suffix = &id[index + marker.len()..];
+    let version = suffix
+        .trim_start_matches(['-', '_'])
+        .split(['-', '_', '+'])
+        .find(|segment| !segment.is_empty())?;
+    Some(LoaderRef {
+        kind,
+        version: version.to_string(),
+    })
+}
+
+fn parse_loader_id(id: &str, game_version: Option<&str>) -> Result<LoaderRef> {
+    let (prefix, mut version) = id
+        .split_once('-')
+        .with_context(|| format!("加载器 ID {id} 缺少版本号"))?;
+    let kind = match prefix.to_ascii_lowercase().as_str() {
+        "neoforge" => LoaderKind::NeoForge,
+        "forge" => LoaderKind::Forge,
+        "fabric" => LoaderKind::Fabric,
+        "quilt" => LoaderKind::Quilt,
+        other => bail!("不支持的加载器 {other}"),
+    };
+    if let Some(game_version) = game_version
+        && let Some(rest) = version.strip_prefix(&format!("{game_version}-"))
+        && !rest.is_empty()
+    {
+        version = rest;
+    }
+    if version.trim().is_empty() {
+        bail!("加载器 {id} 缺少版本号");
+    }
+    Ok(LoaderRef {
+        kind,
+        version: version.trim().to_string(),
+    })
+}
+
+fn is_minecraft_version(value: &str) -> bool {
+    let mut parts = value.split('.');
+    if parts.next() != Some("1") {
+        return false;
+    }
+    let mut segments = 1_usize;
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        segments += 1;
+    }
+    (2..=3).contains(&segments)
+}
+
+fn find_minecraft_version_in(value: &str) -> Option<String> {
+    value
+        .split(['-', '_', '+'])
+        .find(|token| is_minecraft_version(token))
+        .map(str::to_string)
+}
+
+const LAYOUT_MARKERS: &[(&str, u32, bool, bool)] = &[
+    ("versions", 3, true, true),
+    ("libraries", 3, true, true),
+    ("mods", 2, true, true),
+    ("config", 2, true, true),
+    ("options.txt", 2, true, false),
+    ("mmc-pack.json", 2, true, false),
+    ("instance.cfg", 2, true, false),
+    ("assets", 2, false, true),
+    ("servers.dat", 1, false, false),
+    ("resourcepacks", 1, false, true),
+    ("shaderpacks", 1, false, true),
+    ("saves", 1, false, true),
+    ("logs", 1, false, true),
+    ("crash-reports", 1, false, true),
+    ("launcher_profiles.json", 1, false, false),
+    ("usercache.json", 1, false, false),
+];
+
+fn detect_layout(index: &ArchiveIndex) -> Result<Option<LayoutCandidate>> {
+    let mut scored = layout_candidates(index)
+        .into_iter()
+        .filter_map(|root| score_layout(index, &root))
+        .collect::<Vec<_>>();
+    if scored.is_empty() {
+        return Ok(None);
+    }
+
+    scored.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.anchors.cmp(&left.anchors))
+            .then_with(|| left.root.cmp(&right.root))
+    });
+    let best = scored[0].clone();
+    if scored.len() > 1 {
+        bail!("压缩包包含多个可能的游戏目录，无法确定有效根目录");
+    }
+    Ok(Some(best))
+}
+
+fn layout_candidates(index: &ArchiveIndex) -> Vec<String> {
+    let mut candidates = BTreeSet::new();
+    candidates.insert(String::new());
+
+    for special in [".minecraft", "minecraft"] {
+        if index.dirs.contains(special) {
+            candidates.insert(special.to_string());
+        }
+    }
+
+    for top in index.top_level_dirs.iter().take(256) {
+        candidates.insert(top.clone());
+        for special in [".minecraft", "minecraft"] {
+            let nested = format!("{top}/{special}");
+            if index.dirs.contains(&nested.to_lowercase()) {
+                candidates.insert(nested);
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|candidate| seen.insert(candidate.to_lowercase()))
+        .collect()
+}
+
+fn score_layout(index: &ArchiveIndex, root: &str) -> Option<LayoutCandidate> {
+    let mut score = 0_u32;
+    let mut anchors = 0_usize;
+    let mut markers = Vec::new();
+    for (relative, weight, anchor, is_dir) in LAYOUT_MARKERS {
+        let present = if *is_dir {
+            index.has_dir(root, relative)
+        } else {
+            index.has_file(root, relative)
+        };
+        if present {
+            score += *weight;
+            if *anchor {
+                anchors += 1;
+            }
+            markers.push(*relative);
+        }
+    }
+    if score < 2 || anchors == 0 {
+        return None;
+    }
+
+    let has_game_root = ["versions", "libraries", "mods", "config", "options.txt"]
+        .iter()
+        .any(|relative| index.has_dir(root, relative) || index.has_file(root, relative));
+    if !has_game_root
+        && (index.has_file(root, "pack.mcmeta")
+            || index.has_file(root, "fabric.mod.json")
+            || index.has_file(root, "META-INF/mods.toml")
+            || index.has_file(root, "META-INF/neoforge.mods.toml"))
+    {
+        return None;
+    }
+
+    Some(LayoutCandidate {
+        root: root.to_string(),
+        score,
+        anchors,
+        markers,
+    })
+}
+
+fn looks_like_server_directory(index: &ArchiveIndex, root: &str) -> bool {
+    index.has_file(root, "server.properties")
+        && (index.has_file(root, "eula.txt") || index.has_dir(root, "world"))
+}
+
+fn strip_layout_root<'a>(name: &'a str, root: &str) -> Option<&'a str> {
+    if root.is_empty() {
+        return Some(name);
+    }
+    if name.len() <= root.len() || !name[..root.len()].eq_ignore_ascii_case(root) {
+        return None;
+    }
+    name[root.len()..].strip_prefix('/')
+}
+
+fn summarize_content(entries: &[ArchiveEntry], root: &str) -> (Vec<PackContent>, usize, u64) {
+    let mut groups = BTreeMap::<String, (usize, u64)>::new();
+    let mut total_count = 0_usize;
+    let mut total_bytes = 0_u64;
+
+    for entry in entries
+        .iter()
+        .filter(|entry| !entry.is_dir && !is_archive_junk(&entry.name))
+    {
+        let Some(relative) = strip_layout_root(&entry.name, root) else {
+            continue;
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        let group = relative.split('/').next().unwrap_or(relative).to_string();
+        let slot = groups.entry(group).or_default();
+        slot.0 += 1;
+        slot.1 = slot.1.saturating_add(entry.size);
+        total_count += 1;
+        total_bytes = total_bytes.saturating_add(entry.size);
+    }
+
+    let mut content = groups
+        .into_iter()
+        .map(|(path, (file_count, bytes))| PackContent {
+            path,
+            file_count,
+            bytes,
+        })
+        .collect::<Vec<_>>();
+    content.sort_by(|left, right| {
+        right
+            .bytes
+            .cmp(&left.bytes)
+            .then_with(|| right.file_count.cmp(&left.file_count))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+
+    if content.len() > 32 {
+        let rest = content.split_off(31);
+        let rest_count = rest.iter().map(|group| group.file_count).sum();
+        let rest_bytes = rest
+            .iter()
+            .fold(0_u64, |total, group| total.saturating_add(group.bytes));
+        content.push(PackContent {
+            path: "(其他)".to_string(),
+            file_count: rest_count,
+            bytes: rest_bytes,
+        });
+    }
+
+    (content, total_count, total_bytes)
+}
+
+fn join_display(root: &str, child: &str) -> String {
+    if root.is_empty() {
+        child.to_string()
+    } else {
+        format!("{root}/{child}")
+    }
+}
+
+fn archive_name(path: &Path, layout_root: &str) -> String {
+    if !layout_root.is_empty() {
+        let top = layout_root.split('/').next().unwrap_or(layout_root).trim();
+        let lower = top.to_ascii_lowercase();
+        if !top.is_empty() && lower != ".minecraft" && lower != "minecraft" {
+            return top.to_string();
+        }
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("未命名整合包")
+        .to_string()
+}
+
+fn read_instance_name(archive: &mut ZipArchive<File>, root: &str) -> Result<Option<String>> {
+    let Some(text) = read_text_entry(
+        archive,
+        &join_display(root, MULTIMC_INSTANCE),
+        MAX_INSTANCE_CONFIG_BYTES,
+        MULTIMC_INSTANCE,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    for line in text.lines() {
+        if let Some(value) = line.trim().strip_prefix("name=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Ok(Some(value.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn read_json_entry<T: serde::de::DeserializeOwned>(
+    archive: &mut ZipArchive<File>,
+    path: &str,
+    limit: u64,
+    label: &str,
+) -> Result<T> {
+    let entry = archive
+        .by_name(path)
+        .with_context(|| format!("读取 {path} 失败"))?;
+    if entry.size() > limit {
+        bail!(
+            "{label} 大小为 {} 字节，超过识别上限 {} 字节",
+            entry.size(),
+            limit
+        );
+    }
+
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("解压 {path} 失败"))?;
+    if bytes.len() as u64 > limit {
+        bail!("{label} 解压后超过识别上限");
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    serde_json::from_slice(bytes).with_context(|| format!("{label} 不是有效的 JSON"))
+}
+
+fn read_text_entry(
+    archive: &mut ZipArchive<File>,
+    path: &str,
+    limit: u64,
+    label: &str,
+) -> Result<Option<String>> {
+    let entry = match archive.by_name(path) {
+        Ok(entry) => entry,
+        Err(_) => return Ok(None),
+    };
+    if entry.size() > limit {
+        bail!(
+            "{label} 大小为 {} 字节，超过识别上限 {} 字节",
+            entry.size(),
+            limit
+        );
+    }
+
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("解压 {path} 失败"))?;
+    if bytes.len() as u64 > limit {
+        bail!("{label} 解压后超过识别上限");
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 #[derive(Debug)]
@@ -519,25 +1779,40 @@ fn scan_archive_entries(archive: &mut ZipArchive<File>) -> Result<Vec<ArchiveEnt
     Ok(entries)
 }
 
-fn find_modrinth_manifest(entries: &[ArchiveEntry]) -> Result<String> {
-    let suffix = format!("/{MODRINTH_INDEX}");
-    let matches = entries
+fn rooted_manifest_locations(entries: &[ArchiveEntry], file_name: &str) -> Vec<ManifestLocation> {
+    let suffix = format!("/{file_name}");
+    entries
         .iter()
-        .filter(|entry| !entry.is_dir)
+        .filter(|entry| !entry.is_dir && !is_archive_junk(&entry.name))
         .filter_map(|entry| {
-            if entry.name == MODRINTH_INDEX {
-                return Some(entry.name.clone());
+            if entry.name == file_name {
+                return Some(ManifestLocation {
+                    path: entry.name.clone(),
+                    root: String::new(),
+                });
             }
 
-            let prefix = entry.name.strip_suffix(&suffix)?;
-            (!prefix.contains('/')).then(|| entry.name.clone())
+            let root = entry.name.strip_suffix(&suffix)?;
+            if root.is_empty() || root.contains('/') {
+                return None;
+            }
+            Some(ManifestLocation {
+                path: entry.name.clone(),
+                root: root.to_string(),
+            })
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
 
-    match matches.as_slice() {
-        [] => bail!("未找到 {MODRINTH_INDEX}，这不是可识别的 Modrinth .mrpack 整合包"),
-        [manifest] => Ok(manifest.clone()),
-        _ => bail!("压缩包包含多个 {MODRINTH_INDEX}，无法确定有效清单"),
+fn single_rooted_manifest(
+    entries: &[ArchiveEntry],
+    file_name: &str,
+) -> Result<Option<ManifestLocation>> {
+    let mut matches = rooted_manifest_locations(entries, file_name);
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.pop()),
+        _ => bail!("压缩包包含多个 {file_name}，无法确定有效清单"),
     }
 }
 
@@ -565,7 +1840,8 @@ fn read_modrinth_index(
         bail!("{manifest_path} 解压后超过识别上限");
     }
 
-    serde_json::from_slice(&bytes)
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    serde_json::from_slice(bytes)
         .with_context(|| format!("{manifest_path} 不是有效的 Modrinth JSON 清单"))
 }
 
@@ -755,32 +2031,52 @@ fn resolve_dependencies(
 fn collect_overrides(entries: &[ArchiveEntry], root_prefix: &str) -> Result<Vec<PackOverride>> {
     let mut overrides = Vec::new();
 
-    for entry in entries.iter().filter(|entry| !entry.is_dir) {
-        for (directory, source) in [
-            ("overrides", "overrides"),
-            ("client-overrides", "client-overrides"),
-            ("server-overrides", "server-overrides"),
-        ] {
-            let prefix = if root_prefix.is_empty() {
-                format!("{directory}/")
-            } else {
-                format!("{root_prefix}/{directory}/")
-            };
-            let Some(relative) = entry.name.strip_prefix(&prefix) else {
-                continue;
-            };
-
-            validate_relative_path(relative, "overrides 路径", false)?;
-            overrides.push(PackOverride {
-                path: relative.to_string(),
-                size: entry.size,
-                source: source.to_string(),
-            });
-            break;
-        }
+    for directory in ["overrides", "client-overrides", "server-overrides"] {
+        overrides.extend(collect_overrides_in(entries, root_prefix, directory)?);
     }
 
     Ok(overrides)
+}
+
+fn collect_overrides_in(
+    entries: &[ArchiveEntry],
+    root_prefix: &str,
+    directory: &str,
+) -> Result<Vec<PackOverride>> {
+    let prefix = if root_prefix.is_empty() {
+        format!("{directory}/")
+    } else {
+        format!("{root_prefix}/{directory}/")
+    };
+    let mut overrides = Vec::new();
+
+    for entry in entries
+        .iter()
+        .filter(|entry| !entry.is_dir && !is_archive_junk(&entry.name))
+    {
+        let Some(relative) = strip_case_prefix(&entry.name, &prefix) else {
+            continue;
+        };
+        if relative.is_empty() {
+            continue;
+        }
+
+        validate_relative_path(relative, "overrides 路径", false)?;
+        overrides.push(PackOverride {
+            path: relative.to_string(),
+            size: entry.size,
+            source: directory.to_string(),
+        });
+    }
+
+    Ok(overrides)
+}
+
+fn strip_case_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    if value.len() < prefix.len() || !value[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    Some(&value[prefix.len()..])
 }
 
 pub fn install_pack<F>(
@@ -792,6 +2088,12 @@ where
     F: FnMut(PackInstallProgress<'_>),
 {
     let descriptor = inspect_pack(pack_path)?;
+    if descriptor.format != PackFormat::Modrinth {
+        bail!(
+            "当前版本仅支持安装 Modrinth .mrpack，{} 仅支持识别",
+            descriptor.format.label()
+        );
+    }
     fs::create_dir_all(game_root)
         .with_context(|| format!("创建游戏目录 {} 失败", game_root.display()))?;
     let game_root = fs::canonicalize(game_root)
@@ -938,24 +2240,28 @@ fn scan_installable_overrides(pack_path: &Path) -> Result<Vec<InstallableOverrid
     let mut archive = ZipArchive::new(file)
         .with_context(|| format!("无法读取 ZIP 结构 {}", pack_path.display()))?;
     let entries = scan_archive_entries(&mut archive)?;
-    let manifest_path = find_modrinth_manifest(&entries)?;
-    let root_prefix = manifest_path
-        .strip_suffix(MODRINTH_INDEX)
-        .unwrap_or_default()
-        .trim_end_matches('/');
+    let manifest = single_rooted_manifest(&entries, MODRINTH_INDEX)?
+        .context("未找到 modrinth.index.json，这不是可安装的 Modrinth .mrpack")?;
+    let root_prefix = manifest.root;
     let mut seen = HashSet::new();
     let mut overrides = Vec::new();
 
-    for entry in entries.iter().filter(|entry| !entry.is_dir) {
+    for entry in entries
+        .iter()
+        .filter(|entry| !entry.is_dir && !is_archive_junk(&entry.name))
+    {
         for directory in ["overrides", "client-overrides"] {
             let prefix = if root_prefix.is_empty() {
                 format!("{directory}/")
             } else {
                 format!("{root_prefix}/{directory}/")
             };
-            let Some(relative) = entry.name.strip_prefix(&prefix) else {
+            let Some(relative) = strip_case_prefix(&entry.name, &prefix) else {
                 continue;
             };
+            if relative.is_empty() {
+                continue;
+            }
 
             validate_relative_path(relative, "overrides 路径", false)?;
             if !seen.insert(relative.to_lowercase()) {
@@ -1143,6 +2449,19 @@ mod tests {
         writer.finish().expect("finish test pack");
     }
 
+    fn write_archive(path: &Path, files: &[(&str, &[u8])]) {
+        let file = File::create(path).expect("create test archive");
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        for (name, contents) in files {
+            writer.start_file(*name, options).expect("start test file");
+            writer.write_all(contents).expect("write test file");
+        }
+
+        writer.finish().expect("finish test archive");
+    }
+
     fn push_u16(bytes: &mut Vec<u8>, value: u16) {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
@@ -1238,6 +2557,31 @@ mod tests {
         let mut manifest = minimal_manifest();
         manifest["files"] = json!([]);
         manifest
+    }
+
+    fn curseforge_manifest() -> Value {
+        json!({
+            "manifestType": "minecraftModpack",
+            "manifestVersion": 1,
+            "name": "CurseForge Test",
+            "version": "2.0.0",
+            "minecraft": {
+                "version": "1.21.1",
+                "modLoaders": [
+                    {
+                        "id": "neoforge-21.1.268",
+                        "primary": true
+                    }
+                ]
+            },
+            "files": [
+                {
+                    "projectID": 12345,
+                    "fileID": 67890,
+                    "required": true
+                }
+            ]
+        })
     }
 
     #[test]
@@ -1349,23 +2693,287 @@ mod tests {
     }
 
     #[test]
-    fn rejects_archives_without_a_modrinth_manifest() {
-        let path = temporary_pack("missing");
-        let file = File::create(&path).expect("create test pack");
-        let mut writer = ZipWriter::new(file);
-        writer
-            .start_file(
-                "mods/example.jar",
-                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
-            )
-            .expect("start file");
-        writer.write_all(b"not a mod").expect("write file");
-        writer.finish().expect("finish test pack");
+    fn rejects_unknown_archives() {
+        let path = temporary_pack("unknown");
+        write_archive(&path, &[("readme.txt", b"not a pack")]);
 
-        let error = inspect_pack(&path).expect_err("reject missing manifest");
+        let error = inspect_pack(&path).expect_err("reject unknown archive");
 
-        assert!(format!("{error:#}").contains("modrinth.index.json"));
+        assert!(format!("{error:#}").contains("无法识别"));
         fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn recognizes_curseforge_manifest_and_overrides() {
+        let path = temporary_pack("curseforge");
+        let manifest =
+            serde_json::to_string_pretty(&curseforge_manifest()).expect("serialize manifest");
+        write_archive(
+            &path,
+            &[
+                ("manifest.json", manifest.as_bytes()),
+                ("overrides/config/example.toml", b"enabled = true"),
+            ],
+        );
+
+        let descriptor = inspect_pack(&path).expect("recognize CurseForge pack");
+
+        assert_eq!(descriptor.format, PackFormat::CurseForge);
+        assert_eq!(descriptor.name, "CurseForge Test");
+        assert_eq!(descriptor.version, "2.0.0");
+        assert_eq!(descriptor.game_version.as_deref(), Some("1.21.1"));
+        let loader = descriptor.loader.expect("loader");
+        assert_eq!(loader.kind, LoaderKind::NeoForge);
+        assert_eq!(loader.version, "21.1.268");
+        assert_eq!(descriptor.packages.len(), 1);
+        assert_eq!(descriptor.packages[0].project_id, 12345);
+        assert_eq!(descriptor.packages[0].file_id, 67890);
+        assert_eq!(descriptor.overrides.len(), 1);
+        assert_eq!(descriptor.overrides[0].path, "config/example.toml");
+        assert!(descriptor.files.is_empty());
+
+        fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn rejects_invalid_curseforge_manifests() {
+        let cases = [
+            (
+                "type",
+                json!({
+                    "manifestType": "minecraftResourcePack",
+                    "manifestVersion": 1,
+                    "name": "Wrong Type",
+                    "version": "1",
+                    "minecraft": {"version": "1.21.1", "modLoaders": []},
+                    "files": []
+                }),
+                "manifestType",
+            ),
+            (
+                "version",
+                json!({
+                    "manifestType": "minecraftModpack",
+                    "manifestVersion": 2,
+                    "name": "Wrong Version",
+                    "version": "1",
+                    "minecraft": {"version": "1.21.1", "modLoaders": []},
+                    "files": []
+                }),
+                "manifestVersion",
+            ),
+        ];
+
+        for (label, manifest, expected) in cases {
+            let path = temporary_pack(label);
+            let text = serde_json::to_string(&manifest).expect("serialize manifest");
+            write_archive(&path, &[("manifest.json", text.as_bytes())]);
+
+            let error = inspect_pack(&path).expect_err("reject invalid CurseForge manifest");
+
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{label}: {error:#}"
+            );
+            fs::remove_file(path).expect("remove test pack");
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_curseforge_project_references() {
+        let path = temporary_pack("curseforge-duplicate");
+        let mut manifest = curseforge_manifest();
+        manifest["files"]
+            .as_array_mut()
+            .expect("files array")
+            .push(json!({
+                "projectID": 12345,
+                "fileID": 99999,
+                "required": false
+            }));
+        let text = serde_json::to_string(&manifest).expect("serialize manifest");
+        write_archive(&path, &[("manifest.json", text.as_bytes())]);
+
+        let error = inspect_pack(&path).expect_err("reject duplicate project");
+
+        assert!(format!("{error:#}").contains("重复 projectID"));
+        fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn recognizes_wrapped_complete_zip_and_infers_neoforge() {
+        let path = temporary_pack("complete-zip");
+        let profile = json!({
+            "id": "1.21.1-neoforge-21.1.268",
+            "inheritsFrom": "1.21.1",
+            "type": "release",
+            "libraries": [
+                {"name": "net.neoforged:neoforge:21.1.268"}
+            ]
+        });
+        let profile = serde_json::to_string(&profile).expect("serialize profile");
+        write_archive(
+            &path,
+            &[
+                (
+                    "Pack/.minecraft/versions/1.21.1-neoforge-21.1.268/1.21.1-neoforge-21.1.268.json",
+                    profile.as_bytes(),
+                ),
+                ("Pack/.minecraft/mods/example.jar", b"mod"),
+                ("Pack/.minecraft/config/example.toml", b"enabled = true"),
+            ],
+        );
+
+        let descriptor = inspect_pack(&path).expect("recognize complete zip");
+
+        assert_eq!(descriptor.format, PackFormat::CompleteZip);
+        assert_eq!(descriptor.name, "Pack");
+        assert_eq!(descriptor.game_version.as_deref(), Some("1.21.1"));
+        let loader = descriptor.loader.expect("loader");
+        assert_eq!(loader.kind, LoaderKind::NeoForge);
+        assert_eq!(loader.version, "21.1.268");
+        assert_eq!(descriptor.embedded_file_count, 3);
+        assert!(
+            descriptor
+                .content
+                .iter()
+                .any(|group| group.path == "mods" && group.file_count == 1)
+        );
+
+        fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn recognizes_overlay_zip_without_metadata() {
+        let path = temporary_pack("overlay");
+        write_archive(
+            &path,
+            &[
+                ("mods/example.jar", b"mod"),
+                ("config/example.toml", b"enabled = true"),
+            ],
+        );
+
+        let descriptor = inspect_pack(&path).expect("recognize overlay");
+
+        assert_eq!(descriptor.format, PackFormat::CompleteZip);
+        assert!(descriptor.game_version.is_none());
+        assert!(descriptor.loader.is_none());
+        assert!(
+            descriptor
+                .missing
+                .iter()
+                .any(|field| field == "minecraftVersion")
+        );
+        assert!(descriptor.missing.iter().any(|field| field == "loader"));
+        assert!(descriptor.confidence < 0.8);
+        assert_eq!(descriptor.embedded_file_count, 2);
+
+        fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn rejects_ambiguous_game_roots() {
+        let path = temporary_pack("ambiguous-roots");
+        write_archive(
+            &path,
+            &[
+                ("mods/root.jar", b"root mod"),
+                ("Pack/mods/wrapped.jar", b"wrapped mod"),
+                ("Pack/config/example.toml", b"enabled = true"),
+            ],
+        );
+
+        let error = inspect_pack(&path).expect_err("reject ambiguous roots");
+
+        assert!(format!("{error:#}").contains("多个可能的游戏目录"));
+        fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn recognizes_multimc_instance() {
+        let path = temporary_pack("multimc");
+        let pack = json!({
+            "formatVersion": 1,
+            "components": [
+                {
+                    "uid": "net.minecraft",
+                    "version": "1.21.1",
+                    "important": true
+                },
+                {
+                    "uid": "net.neoforged",
+                    "version": "21.1.268",
+                    "important": true
+                }
+            ]
+        });
+        let pack = serde_json::to_string(&pack).expect("serialize mmc pack");
+        write_archive(
+            &path,
+            &[
+                ("Instance/mmc-pack.json", pack.as_bytes()),
+                (
+                    "Instance/instance.cfg",
+                    b"name=Prism Test\nInstanceType=OneSix\n",
+                ),
+                ("Instance/minecraft/mods/example.jar", b"mod"),
+            ],
+        );
+
+        let descriptor = inspect_pack(&path).expect("recognize MultiMC instance");
+
+        assert_eq!(descriptor.format, PackFormat::MultiMc);
+        assert_eq!(descriptor.name, "Prism Test");
+        assert_eq!(descriptor.game_version.as_deref(), Some("1.21.1"));
+        let loader = descriptor.loader.expect("loader");
+        assert_eq!(loader.kind, LoaderKind::NeoForge);
+        assert_eq!(loader.version, "21.1.268");
+        assert_eq!(descriptor.embedded_file_count, 1);
+
+        fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn rejects_server_directories() {
+        let path = temporary_pack("server-dir");
+        write_archive(
+            &path,
+            &[
+                ("server.properties", b"motd=Mossbridge\n"),
+                ("eula.txt", b"eula=true\n"),
+                ("world/level.dat", b"world"),
+            ],
+        );
+
+        let error = inspect_pack(&path).expect_err("reject server directory");
+
+        assert!(format!("{error:#}").contains("服务端"));
+        fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn rejects_installing_non_modrinth_packs() {
+        let path = temporary_pack("install-curseforge");
+        let game_root = temporary_game_root("install-curseforge");
+        let manifest = serde_json::to_string(&curseforge_manifest()).expect("serialize manifest");
+        write_archive(
+            &path,
+            &[
+                ("manifest.json", manifest.as_bytes()),
+                ("overrides/config/example.toml", b"enabled = true"),
+            ],
+        );
+
+        let error = install_pack(&path, &game_root, |_| {}).expect_err("reject non-Modrinth");
+
+        assert!(format!("{error:#}").contains("仅支持安装 Modrinth"));
+        assert!(!game_root.join("config/example.toml").exists());
+
+        fs::remove_file(path).expect("remove test pack");
+        if game_root.exists() {
+            fs::remove_dir_all(game_root).expect("remove game root");
+        }
     }
 
     #[test]
@@ -1413,6 +3021,10 @@ mod tests {
                 },
             ],
             overrides: Vec::new(),
+            packages: Vec::new(),
+            content: Vec::new(),
+            embedded_file_count: 0,
+            embedded_bytes: 0,
             confidence: 1.0,
             evidence: Vec::new(),
             missing: Vec::new(),

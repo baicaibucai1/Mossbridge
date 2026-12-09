@@ -1,7 +1,7 @@
 use crate::instances::{CreateInstanceRequest, InstanceList, InstanceView};
 use crate::{AppState, mark_idle, try_mark_busy};
 use launcher_core::{
-    GamePaths, LaunchConfig, LoaderRef, PackFormat, detect_java, http, inspect_pack,
+    GamePaths, LaunchConfig, LoaderRef, PackContent, PackFormat, detect_java, http, inspect_pack,
     install_version, launch, ping_server,
 };
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,12 @@ pub struct PackInspection {
     total_download_bytes: u64,
     override_count: usize,
     download_hosts: Vec<String>,
+    package_count: usize,
+    embedded_file_count: usize,
+    embedded_bytes: u64,
+    content: Vec<PackContent>,
+    install_supported: bool,
+    install_blocked_reason: Option<String>,
     confidence: f32,
     missing: Vec<String>,
     warnings: Vec<String>,
@@ -290,6 +296,24 @@ pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result
     let total_download_bytes = descriptor.total_download_bytes();
     let override_count = descriptor.overrides.len();
     let download_hosts = descriptor.download_hosts();
+    let package_count = descriptor.packages.len();
+    let embedded_file_count = descriptor.embedded_file_count;
+    let embedded_bytes = descriptor.embedded_bytes;
+    let format = descriptor.format;
+    let install_supported = format == PackFormat::Modrinth;
+    let install_blocked_reason = if install_supported {
+        None
+    } else {
+        Some(match format {
+            PackFormat::CurseForge => {
+                "CurseForge 清单只提供 projectID/fileID，文件解析与下载尚未接入；当前仅支持识别。"
+                    .to_string()
+            }
+            PackFormat::MultiMc => "MultiMC / Prism 实例导入尚未接入；当前仅支持识别。".to_string(),
+            PackFormat::CompleteZip => "完整实例 ZIP 导入尚未接入；当前仅支持识别。".to_string(),
+            PackFormat::Modrinth => unreachable!("Modrinth packs are install supported"),
+        })
+    };
 
     Ok(PackInspection {
         path: display_path,
@@ -305,6 +329,12 @@ pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result
         total_download_bytes,
         override_count,
         download_hosts,
+        package_count,
+        embedded_file_count,
+        embedded_bytes,
+        content: descriptor.content,
+        install_supported,
+        install_blocked_reason,
         confidence: descriptor.confidence,
         missing: descriptor.missing,
         warnings: descriptor.warnings,

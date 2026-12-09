@@ -24,13 +24,15 @@
   - 自动安装使用 Adoptium Temurin JRE 21 Windows x64：API 元数据、优先清华镜像、官方 Release 回退、SHA-256/大小校验、安全 ZIP 解压和安装后 `java -version` 复验
   - 已用真实网络下载验证：Temurin `21.0.13.1+2-LTS`；安装命令为 `target\debug\launcher-cli.exe java install --root <dir>`
   - 边界：自动安装仅支持 Windows x64；网络受限时仍可通过 `MOSSBRIDGE_JAVA` / `JAVA_HOME` 指定 Java
-- S3 包体识别：部分完成（2026-12-08）
-  - 已支持 Modrinth `.mrpack`：读取 ZIP 中央目录与 `modrinth.index.json`，还原名称、版本、Minecraft、加载器、文件、下载源和 overrides
-  - 已接入实例管理 UI，可从服务端 CLI 下载或直接拖入 `.mrpack`，创建独立实例并安装客户端文件与 overrides
-  - 识别阶段不解压、不执行包内文件；安装阶段也不会执行包内程序
-  - 已校验路径穿越、大小写冲突/重复路径、符号链接、Windows 保留设备名、无效下载协议和哈希格式
-  - CLI：`target\debug\launcher-cli.exe pack inspect <file.mrpack>`
-  - 尚未实现 CurseForge、MultiMC/Prism、完全 zip 识别以及加载器运行时安装
+- S3 包体识别：完成识别矩阵（2026-12-09）
+  - Modrinth `.mrpack`：读取 ZIP 中央目录与 `modrinth.index.json`，还原名称、版本、Minecraft、加载器、文件、下载源和 overrides
+  - CurseForge：校验 `manifest.json` 的 `manifestType` / `manifestVersion` / `minecraft.version` / primary 加载器，输出 `projectID/fileID` 引用与 overrides
+  - MultiMC / Prism：读取 `mmc-pack.json` 与 `instance.cfg`，解析 `net.minecraft` 和加载器组件，识别 `minecraft/` 或 `.minecraft/` 游戏根
+  - 完整实例 ZIP：支持无包装、单层目录包装、`.minecraft/`、`minecraft/`；从 `versions/<id>/<id>.json` 推断版本和常见加载器，失败时写入 `missing`
+  - 已校验路径穿越、大小写冲突/重复路径、符号链接、Windows 保留设备名、无效下载协议、重复 CurseForge project/file、多个游戏根和服务端目录
+  - 识别阶段不解压、不执行包内文件；安装阶段仅支持 Modrinth，其他格式在 UI 中禁用安装
+  - CLI：`target\debug\launcher-cli.exe pack inspect <file.mrpack|zip>`
+  - 尚未实现 CurseForge / 完整 ZIP 的导入流水线和加载器运行时安装
 - S6 Tauri 薄壳：进行中（2026-12-08）
   - 首页、设置、运行记录、准备与启动按钮已接入
   - `launcher://stage`、`launcher://exited` 与 `launcher://java-install` 事件已接通
@@ -41,7 +43,7 @@
   - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
   - 当前桌面端已支持独立实例目录；版本、运行库和资源文件仍共用
   - 安装版不会打包完整 JRE，首次使用按需下载到共享 Java 目录
-- 下一步：执行 Modrinth 安装计划、补齐加载器运行时和其他包体格式
+- 下一步：执行 Modrinth 安装计划、补齐加载器运行时、CurseForge / 完整 ZIP 导入
 
 ## 1. 为什么先做 Spike
 

@@ -209,6 +209,15 @@ pub struct PackDescriptor {
 
 `PackDescriptor` 是“识别结果”，不是“已安装实例”。它必须允许字段缺失，并用 `missing` 表达需要用户确认的信息。
 
+S3 当前实现的最小结构：
+
+- `PackFormat`：`Modrinth`、`CurseForge`、`MultiMc`、`CompleteZip`；`Native` 与 `Unknown` 仍是后续目标。
+- `PackFile`：只表达已解析的远程文件（`path` / `side` / `size` / `sha1` / `sha512` / `downloads`）。
+- `PackPackage`：表达 CurseForge 的 `projectID` / `fileID` / `required`，不伪造文件名、路径或哈希。
+- `PackContent`：表达完整 ZIP 内按顶层目录聚合的文件数与字节数。
+- `PackDescriptor` 新增 `packages`、`content`、`embedded_file_count`、`embedded_bytes`；`confidence` 允许低于 0.5，用于纯 Overlay 或元数据不足的包。
+- `PackInspection` 只暴露 UI 需要的计数、内容分组和 `installSupported` / `installBlockedReason`，不把完整文件明细发给前端。
+
 ### 6.2 原生包格式
 
 V1 的原生格式使用 `server-pack.json`，作为长期维护和增量更新的主格式：
@@ -377,6 +386,15 @@ MultiMC/Prism 先做识别和友好提示，Reader 可以在后续版本补齐�
 - `manifest.json` / `modrinth.index.json`
 
 推断失败时，让用户选择游戏版本和加载器。**宁可多问一句，不要装错。**
+
+S3 实现状态（2026-12-09）：
+
+- 已实现 Modrinth、CurseForge、MultiMC/Prism、完整实例 ZIP 四类识别。
+- CurseForge 只解析 `manifest.json`，输出 `projectID/fileID`；文件解析必须走后续 API 层，当前不进入安装。
+- MultiMC/Prism 解析 `mmc-pack.json` 与 `instance.cfg`，只读取 `name`，绝不执行 `instance.cfg` 中的任何命令字段。
+- 完整 ZIP 支持无包装、单层目录、`.minecraft/`、`minecraft/`；只接受唯一最佳游戏根，多个同分候选直接拒绝。
+- 识别到 `server.properties` + `eula.txt` 或 `world/` 时拒绝为客户端整合包。
+- 安装流水线仍只接受 Modrinth；其他格式在 UI 中禁用安装，后端也会再次拒绝。
 
 ## 8. 安装流水线
 

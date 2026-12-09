@@ -102,7 +102,11 @@ export interface ServerSyncApplied {
   downloadedBytes: number;
 }
 
-export type PackFormat = "modrinth";
+export type PackFormat =
+  | "modrinth"
+  | "curseForge"
+  | "multiMc"
+  | "completeZip";
 export type LoaderKind =
   | "vanilla"
   | "fabric"
@@ -113,6 +117,12 @@ export type LoaderKind =
 export interface PackLoader {
   kind: LoaderKind;
   version: string;
+}
+
+export interface PackContent {
+  path: string;
+  fileCount: number;
+  bytes: number;
 }
 
 export interface PackInspection {
@@ -129,6 +139,12 @@ export interface PackInspection {
   totalDownloadBytes: number;
   overrideCount: number;
   downloadHosts: string[];
+  packageCount: number;
+  embeddedFileCount: number;
+  embeddedBytes: number;
+  content: PackContent[];
+  installSupported: boolean;
+  installBlockedReason: string | null;
   confidence: number;
   missing: string[];
   warnings: string[];
@@ -302,8 +318,8 @@ export async function choosePackFile(): Promise<string | null> {
     directory: false,
     filters: [
       {
-        name: "Modrinth 整合包 (.mrpack)",
-        extensions: ["mrpack"],
+        name: "Minecraft 整合包 (.mrpack, .zip)",
+        extensions: ["mrpack", "zip"],
       },
     ],
   });
