@@ -2,6 +2,7 @@ mod commands;
 mod instances;
 mod pack_portal;
 
+use anyhow::Context;
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
@@ -16,14 +17,16 @@ use tauri::{
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) install_root: PathBuf,
+    pub(crate) java_root: PathBuf,
     instances: Arc<RwLock<instances::InstanceManager>>,
     busy: Arc<AtomicBool>,
 }
 
 impl AppState {
-    fn new(install_root: PathBuf, manager: instances::InstanceManager) -> Self {
+    fn new(install_root: PathBuf, java_root: PathBuf, manager: instances::InstanceManager) -> Self {
         Self {
             install_root,
+            java_root,
             instances: Arc::new(RwLock::new(manager)),
             busy: Arc::new(AtomicBool::new(false)),
         }
@@ -92,6 +95,11 @@ pub fn run() {
 
             let install_root = data_root(app.handle())?;
             std::fs::create_dir_all(&install_root)?;
+            let java_root = install_root
+                .parent()
+                .context("install root has no parent directory")?
+                .join("java");
+            std::fs::create_dir_all(&java_root)?;
             let manager = instances::InstanceManager::load(
                 install_root.clone(),
                 instances::DEFAULT_SERVER_ADDRESS,
@@ -103,7 +111,8 @@ pub fn run() {
                 active.name,
                 active.game_root.display()
             );
-            app.manage(AppState::new(install_root, manager));
+            log::info!("managed Java root: {}", java_root.display());
+            app.manage(AppState::new(install_root, java_root, manager));
             if let Err(error) = setup_tray(app.handle()) {
                 log::warn!("could not initialize system tray: {error}");
             }
@@ -130,6 +139,7 @@ pub fn run() {
             pack_portal::list_server_packs,
             pack_portal::download_server_pack,
             pack_portal::install_pack_instance,
+            commands::install_java,
             commands::prepare_game,
             commands::launch_game
         ])

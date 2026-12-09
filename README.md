@@ -4,12 +4,12 @@
 
 ## 当前状态
 
-- 阶段：S1 原版启动已验证，Tauri 2 安装版 UI 已可运行
+- 阶段：S1 原版启动、S2 Java 检测与自动安装已验证，Tauri 2 安装版 UI 已可运行
 - 平台：Windows 10/11 x64（V1）
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、Java 21 检测、客户端检查/安装、Modrinth `.mrpack` 识别与客户端文件安装、服务端整合包目录与 Bearer 鉴权、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
+- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、Java 21 检测与 Temurin JRE 自动安装、客户端检查/安装、Modrinth `.mrpack` 识别与客户端文件安装、服务端整合包目录与 Bearer 鉴权、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
 - 安装包：`target/release/bundle/nsis/Mossbridge_0.1.0_x64-setup.exe`
 - 最后更新：2026-12-09
 
@@ -39,15 +39,16 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
 
 多实例数据布局：
 
-- `%APPDATA%\Mossbridge\minecraft`：默认实例的游戏目录，同时保存共享的 `versions`、`libraries`、`assets`、`runtime`。
+- `%APPDATA%\Mossbridge\minecraft`：默认实例的游戏目录，同时保存共享的 `versions`、`libraries`、`assets`。
 - `%APPDATA%\Mossbridge\instances\<instance-id>`：新建实例的独立游戏目录，只存放该服务器的 mods、config、存档、资源包等。
 - `%APPDATA%\Mossbridge\instances.json`：实例名称、服务器地址和当前实例。
+- `%APPDATA%\Mossbridge\java\runtime\temurin-21`：Mossbridge 管理的 Java 运行时，位于游戏目录之外，避免整合包覆盖文件被误当成 Java。
 
 左侧底部的“实例管理”入口可切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。实例管理可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack`；确认后会创建独立实例并安装客户端文件。关闭主窗口时应用会隐藏到系统托盘通知区域，不在任务栏保留窗口；点击托盘图标或菜单可重新打开，托盘菜单也可彻底退出。
 
 首次以 Mossbridge 启动时，如果新数据目录不存在且旧目录 `%APPDATA%\MCLauncher\minecraft` 存在，启动器会尝试将旧目录原子迁移到新位置；迁移失败时继续使用旧目录，保证已有客户端仍可启动。
 
-启动器会按以下顺序查找 Java 21：`MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、`JAVA_HOME`、`PATH`、数据目录下的 `runtime`/`java`/`.runtime`。当前版本尚未自动下载 Java；本机开发环境可使用 `.tools` 中的 Temurin JRE 21。
+启动器会按以下顺序查找 Java 21：`MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、受管运行时、`JAVA_HOME`、Windows 注册表与常见安装目录、`PATH`。没有可用 Java 时，首页和设置页可以一键安装 Eclipse Temurin JRE 21：元数据来自 Adoptium，优先使用清华镜像下载，失败后回退到 Adoptium 官方 GitHub Release；安装前校验 Adoptium 提供的 SHA-256 与文件大小，安装后执行 `java -version` 复验。自动安装当前仅支持 Windows x64。
 
 ## 开发与构建
 
@@ -69,6 +70,7 @@ CLI 仍可用于独立验证 Core：
 ```powershell
 cargo build --workspace --offline
 target\debug\launcher-cli.exe doctor
+target\debug\launcher-cli.exe java install --root .minecraft-test
 target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048 --server mcp16.rhymc.com:1083
 target\debug\launcher-cli.exe pack inspect <file.mrpack>
 target\debug\launcher-cli.exe server sync mc3.rhymc.com:35383 --root .minecraft-test
@@ -117,4 +119,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-按 `docs/spike-plan.md` 继续完成 Java 自动安装、加载器运行时安装、CurseForge 与完全 zip 识别、微软登录和整合包导出。
+按 `docs/spike-plan.md` 继续完成加载器运行时安装、CurseForge 与完全 zip 识别、微软登录和整合包导出。

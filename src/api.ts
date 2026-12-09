@@ -17,7 +17,16 @@ export interface LauncherStatus {
   instanceServer: string;
   javaPath: string | null;
   javaVersion: string | null;
+  javaError: string | null;
+  javaRequiredMajor: number;
+  javaInstallSupported: boolean;
   gameVersion: string;
+}
+
+export interface JavaInstallResult {
+  path: string;
+  version: string;
+  major: number;
 }
 
 export interface PreparedGame {
@@ -173,9 +182,17 @@ export interface ExitedPayload {
   success: boolean;
 }
 
+export interface JavaInstallPayload {
+  phase: "metadata" | "downloading" | "complete";
+  message: string;
+  downloadedBytes: number | null;
+  totalBytes: number | null;
+}
+
 interface LauncherEventHandlers {
   onStage: (payload: StagePayload) => void;
   onExited: (payload: ExitedPayload) => void;
+  onJavaInstall: (payload: JavaInstallPayload) => void;
 }
 
 const demoStatus: LauncherStatus = {
@@ -187,6 +204,9 @@ const demoStatus: LauncherStatus = {
   instanceServer: "mcp16.rhymc.com:1083",
   javaPath: null,
   javaVersion: null,
+  javaError: "浏览器预览模式不会探测本机 Java",
+  javaRequiredMajor: 21,
+  javaInstallSupported: false,
   gameVersion: "1.21.1",
 };
 
@@ -214,6 +234,14 @@ export async function getLauncherStatus(): Promise<LauncherStatus> {
   }
 
   return invoke<LauncherStatus>("get_launcher_status");
+}
+
+export async function installJava(): Promise<JavaInstallResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Java 安装需要在桌面应用中使用");
+  }
+
+  return invoke<JavaInstallResult>("install_java");
 }
 
 export async function getInstances(): Promise<InstanceList> {
@@ -381,6 +409,9 @@ export async function subscribeToLauncherEvents(
     }),
     listen<ExitedPayload>("launcher://exited", (event) => {
       handlers.onExited(event.payload);
+    }),
+    listen<JavaInstallPayload>("launcher://java-install", (event) => {
+      handlers.onJavaInstall(event.payload);
     }),
   ]);
 

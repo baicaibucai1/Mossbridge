@@ -1,6 +1,7 @@
 pub mod arguments;
 pub mod http;
 pub mod java;
+pub mod java_install;
 pub mod launch;
 pub mod packs;
 pub mod paths;
@@ -9,6 +10,7 @@ pub mod server_sync;
 pub mod version;
 
 pub use java::{JavaRuntime, detect_java, inspect_java};
+pub use java_install::install_temurin_jre;
 pub use launch::{LaunchConfig, launch, offline_uuid};
 pub use packs::{
     FileSide, LoaderKind, LoaderRef, PackDescriptor, PackFile, PackFormat, PackInstallProgress,

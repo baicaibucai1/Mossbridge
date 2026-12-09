@@ -6,7 +6,7 @@ use launcher_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 const GAME_VERSION: &str = "1.21.1";
 const REQUIRED_JAVA_MAJOR: u32 = 21;
@@ -22,6 +22,9 @@ pub struct LauncherStatus {
     instance_server: String,
     java_path: Option<String>,
     java_version: Option<String>,
+    java_error: Option<String>,
+    java_required_major: u32,
+    java_install_supported: bool,
     game_version: String,
 }
 
@@ -32,6 +35,14 @@ pub struct PreparedGame {
     version: String,
     data_root: String,
     install_root: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JavaInstallResult {
+    path: String,
+    version: String,
+    major: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -83,19 +94,30 @@ struct ExitedPayload {
     success: bool,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JavaInstallPayload {
+    phase: String,
+    message: String,
+    downloaded_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+}
+
 #[tauri::command]
-pub fn get_launcher_status(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<LauncherStatus, String> {
+pub async fn get_launcher_status(state: State<'_, AppState>) -> Result<LauncherStatus, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || build_launcher_status(&state))
+        .await
+        .map_err(|error| format!("运行环境检查任务失败: {error}"))?
+}
+
+fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
     let instance = state
         .active_instance()
         .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
-    let java = detect_java(
-        &java_roots(&app, &state.install_root, &instance.game_root),
-        REQUIRED_JAVA_MAJOR,
-    )
-    .ok();
+    let java = detect_java(&java_roots(state), REQUIRED_JAVA_MAJOR);
+    let java_error = java.as_ref().err().map(|error| format!("{error:#}"));
+    let java = java.ok();
     log::info!(
         "launcher status requested: java={}",
         java.as_ref()
@@ -114,6 +136,9 @@ pub fn get_launcher_status(
             .as_ref()
             .map(|runtime| runtime.path.to_string_lossy().into_owned()),
         java_version: java.map(|runtime| runtime.version),
+        java_error,
+        java_required_major: REQUIRED_JAVA_MAJOR,
+        java_install_supported: cfg!(all(windows, target_arch = "x86_64")),
         game_version: GAME_VERSION.to_string(),
     })
 }
@@ -175,6 +200,71 @@ pub async fn inspect_pack_file(path: String) -> Result<PackInspection, String> {
         .await
         .map_err(|error| format!("整合包识别任务失败: {error}"))?
         .map_err(|error| format!("整合包识别失败: {error:#}"))
+}
+
+#[tauri::command]
+pub async fn install_java(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<JavaInstallResult, String> {
+    let state = state.inner().clone();
+    if !try_mark_busy(&state) {
+        return Err("已有任务正在进行，请等待当前操作结束".to_string());
+    }
+
+    let java_root = state.java_root.clone();
+    let app_for_task = app.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        emit_java_install(
+            &app_for_task,
+            "metadata",
+            "正在获取 Temurin Java 21 运行时信息",
+            None,
+            None,
+        );
+        let mut last_percent = u64::MAX;
+        let runtime = launcher_core::install_temurin_jre(
+            &java_root,
+            REQUIRED_JAVA_MAJOR,
+            |downloaded, total| {
+                let percent = downloaded
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(0);
+                if percent != last_percent {
+                    last_percent = percent;
+                    emit_java_install(
+                        &app_for_task,
+                        "downloading",
+                        &format!(
+                            "正在下载 Java 21：{}%（{} / {} MiB）",
+                            percent,
+                            downloaded / (1024 * 1024),
+                            total / (1024 * 1024)
+                        ),
+                        Some(downloaded),
+                        Some(total),
+                    );
+                }
+            },
+        )?;
+        emit_java_install(
+            &app_for_task,
+            "complete",
+            &format!("Java {} 已安装并完成校验", runtime.version),
+            None,
+            None,
+        );
+        Ok::<_, anyhow::Error>(JavaInstallResult {
+            path: runtime.path.to_string_lossy().into_owned(),
+            version: runtime.version,
+            major: runtime.major,
+        })
+    })
+    .await;
+    mark_idle(&state);
+    let result = joined.map_err(|error| format!("Java 安装任务失败: {error}"))?;
+    result.map_err(|error| format!("Java 安装失败: {error:#}"))
 }
 
 pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result<PackInspection> {
@@ -296,11 +386,15 @@ pub async fn prepare_game(
 
     let app_for_task = app.clone();
     let install_root = state.install_root.clone();
-    let instance = state
-        .active_instance()
-        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
+    let instance = match state.active_instance() {
+        Ok(instance) => instance,
+        Err(error) => {
+            mark_idle(&state);
+            return Err(format!("读取当前实例失败: {error:#}"));
+        }
+    };
     let instance_root = instance.game_root.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<PreparedGame> {
+    let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<PreparedGame> {
         emit_stage(
             &app_for_task,
             "checking",
@@ -329,10 +423,9 @@ pub async fn prepare_game(
             install_root: install_root.to_string_lossy().into_owned(),
         })
     })
-    .await
-    .map_err(|error| format!("后台准备任务失败: {error}"))?;
-
+    .await;
     mark_idle(&state);
+    let result = joined.map_err(|error| format!("后台准备任务失败: {error}"))?;
     result.map_err(|error| format!("{error:#}"))
 }
 
@@ -347,11 +440,8 @@ pub async fn launch_game(
     let instance = state
         .active_instance()
         .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
-    let java = detect_java(
-        &java_roots(&app, &state.install_root, &instance.game_root),
-        REQUIRED_JAVA_MAJOR,
-    )
-    .map_err(|error| format!("{error:#}"))?;
+    let java = detect_java(&java_roots(&state), REQUIRED_JAVA_MAJOR)
+        .map_err(|error| format!("{error:#}"))?;
     log::info!("launch requested with {}", java.path.display());
 
     if !try_mark_busy(&state) {
@@ -363,7 +453,7 @@ pub async fn launch_game(
     let install_root = state.install_root.clone();
     let instance_root = instance.game_root;
     let java_path = java.path;
-    let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<u32> {
+    let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<u32> {
         emit_stage(
             &app_for_task,
             "checking",
@@ -429,8 +519,15 @@ pub async fn launch_game(
 
         Ok(pid)
     })
-    .await
-    .map_err(|error| format!("后台启动任务失败: {error}"))?;
+    .await;
+
+    let result = match joined {
+        Ok(result) => result,
+        Err(error) => {
+            mark_idle(&state);
+            return Err(format!("后台启动任务失败: {error}"));
+        }
+    };
 
     match result {
         Ok(pid) => Ok(LaunchStarted { pid }),
@@ -452,24 +549,26 @@ pub(crate) fn emit_stage(app: &AppHandle, stage: &str, message: impl Into<String
     );
 }
 
-fn java_roots(
+fn emit_java_install(
     app: &AppHandle,
-    install_root: &std::path::Path,
-    instance_root: &std::path::Path,
-) -> Vec<PathBuf> {
-    let mut roots = vec![
-        install_root.join("runtime"),
-        install_root.join("java"),
-        install_root.join(".runtime"),
-        instance_root.join("runtime"),
-        instance_root.join("java"),
-        instance_root.join(".runtime"),
-    ];
+    phase: &str,
+    message: &str,
+    downloaded_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+) {
+    let _ = app.emit(
+        "launcher://java-install",
+        JavaInstallPayload {
+            phase: phase.to_string(),
+            message: message.to_string(),
+            downloaded_bytes,
+            total_bytes,
+        },
+    );
+}
 
-    if let Ok(resources) = app.path().resource_dir() {
-        roots.push(resources.join("jre21"));
-        roots.push(resources.join("runtime"));
-    }
+fn java_roots(state: &AppState) -> Vec<PathBuf> {
+    let mut roots = vec![state.java_root.join("runtime")];
 
     if cfg!(debug_assertions) {
         let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

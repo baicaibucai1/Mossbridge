@@ -28,6 +28,7 @@ fn build_client(timeout: Duration, redirects: Option<Policy>) -> Result<Client> 
             crate::LAUNCHER_NAME,
             crate::LAUNCHER_VERSION
         ))
+        .connect_timeout(timeout.min(Duration::from_secs(20)))
         .timeout(timeout);
 
     if let Some(policy) = redirects {

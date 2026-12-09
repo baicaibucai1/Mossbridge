@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use launcher_core::{
     GamePaths, LaunchConfig, apply_server_sync, check_server_sync_with_manifest, detect_java, http,
-    inspect_java, inspect_pack, install_version, launch, ping_server,
+    inspect_java, inspect_pack, install_temurin_jre, install_version, launch, ping_server,
 };
 use std::collections::HashMap;
 use std::env;
@@ -30,6 +30,7 @@ fn run() -> Result<()> {
     match command.as_str() {
         "doctor" => doctor(&args),
         "install" => install(&args),
+        "java" => java_command(&args),
         "launch" => launch_command(&args),
         "pack" => pack_command(&args),
         "server" => server_command(&args),
@@ -40,6 +41,42 @@ fn run() -> Result<()> {
         }
         other => bail!("unknown command: {other} (use --help)"),
     }
+}
+
+fn java_command(args: &[String]) -> Result<()> {
+    let Some(subcommand) = args.first() else {
+        bail!("missing java subcommand (use `java install`)");
+    };
+    match subcommand.as_str() {
+        "install" => java_install(&args[1..]),
+        other => bail!("unknown java subcommand: {other}"),
+    }
+}
+
+fn java_install(args: &[String]) -> Result<()> {
+    let flags = parse_flags(args)?;
+    let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
+    let mut last_percent = u64::MAX;
+    let runtime = install_temurin_jre(&root, MINIMUM_JAVA_MAJOR, |downloaded, total| {
+        let percent = downloaded
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0);
+        if percent != last_percent {
+            last_percent = percent;
+            eprintln!(
+                "downloading Java 21: {percent}% ({} / {} MiB)",
+                downloaded / (1024 * 1024),
+                total / (1024 * 1024)
+            );
+        }
+    })?;
+    println!(
+        "Installed Java {} at {}",
+        runtime.version,
+        runtime.path.display()
+    );
+    Ok(())
 }
 
 fn pack_command(args: &[String]) -> Result<()> {
@@ -165,7 +202,7 @@ fn install(args: &[String]) -> Result<()> {
     let flags = parse_flags(args)?;
     let version = flag(&flags, "version", DEFAULT_VERSION);
     let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
-    let paths = GamePaths::new(root);
+    let paths = GamePaths::new(root.clone());
     let client = http::client()?;
     let installed = install_version(&client, &paths, &version)?;
     println!(
@@ -181,9 +218,9 @@ fn launch_command(args: &[String]) -> Result<()> {
     let flags = parse_flags(args)?;
     let version = flag(&flags, "version", DEFAULT_VERSION);
     let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
-    let paths = GamePaths::new(root);
+    let paths = GamePaths::new(root.clone());
     let username = flag(&flags, "username", "Player");
-    let java = find_java(flags.get("java").map(String::as_str))?;
+    let java = find_java(flags.get("java").map(String::as_str), &root)?;
     let memory_mb = flag(&flags, "memory", "2048")
         .parse::<u32>()
         .context("--memory must be a number")?;
@@ -226,7 +263,7 @@ fn run_command(args: &[String]) -> Result<()> {
 fn doctor(args: &[String]) -> Result<()> {
     let flags = parse_flags(args)?;
     let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
-    let java = find_java(flags.get("java").map(String::as_str))?;
+    let java = find_java(flags.get("java").map(String::as_str), &root)?;
 
     println!("java: {}", java.display());
     let output = Command::new(&java)
@@ -239,7 +276,7 @@ fn doctor(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn find_java(explicit: Option<&str>) -> Result<PathBuf> {
+fn find_java(explicit: Option<&str>, root: &std::path::Path) -> Result<PathBuf> {
     if let Some(path) = explicit {
         let path = PathBuf::from(path);
         if !path.is_file() {
@@ -256,9 +293,17 @@ fn find_java(explicit: Option<&str>) -> Result<PathBuf> {
         return Ok(runtime.path);
     }
 
-    detect_java(&[PathBuf::from(".tools")], MINIMUM_JAVA_MAJOR)
-        .map(|runtime| runtime.path)
-        .map_err(|error| error.context("Java not found; pass --java <path-to-java.exe>"))
+    detect_java(
+        &[
+            root.join("runtime"),
+            root.join("java"),
+            root.join(".runtime"),
+            PathBuf::from(".tools"),
+        ],
+        MINIMUM_JAVA_MAJOR,
+    )
+    .map(|runtime| runtime.path)
+    .map_err(|error| error.context("Java not found; pass --java <path-to-java.exe>"))
 }
 
 fn parse_flags(args: &[String]) -> Result<HashMap<String, String>> {
@@ -293,6 +338,7 @@ fn print_help() {
 Commands:
   doctor   [--java <path>] [--root <dir>]
   install  [--version 1.21.1] [--root <dir>]
+  java install [--root <dir>]
   launch   [--version 1.21.1] [--root <dir>] [--java <path>]
            [--username <name>] [--memory <mb>] [--width <px>] [--height <px>]
            [--server <host:port>] [--game-dir <dir>]
@@ -305,7 +351,8 @@ Commands:
 Defaults:
   version: 1.21.1
   root:    .minecraft-test
-  java:    JAVA_HOME, PATH, then .tools/jre21
+  java:    MOSSBRIDGE_JAVA, JAVA_HOME, managed runtime, Windows registry,
+           common install directories, PATH
 "#
     );
 }

@@ -659,6 +659,29 @@ input:focus-visible {
   background: var(--warning-bg);
 }
 
+.inline-notice-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.inline-notice-copy small {
+  overflow: hidden;
+  color: #7a6a47;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inline-notice-action {
+  min-width: 112px;
+  flex: 0 0 auto;
+  padding: 8px 11px;
+  font-size: 12px;
+}
+
 .inline-notice svg,
 .error-banner svg {
   width: 16px;
@@ -2651,6 +2674,43 @@ input:focus-visible {
   white-space: nowrap;
 }
 
+.settings-java-install {
+  display: flex;
+  margin-top: 13px;
+  padding-top: 12px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  border-top: 1px solid #e4ebe1;
+}
+
+.settings-java-install p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.settings-install-button {
+  min-width: 132px;
+  padding: 8px 12px;
+  font-size: 11.5px;
+}
+
+.settings-install-message,
+.settings-install-error {
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.settings-install-message {
+  color: var(--text-soft);
+}
+
+.settings-install-error {
+  color: var(--danger);
+}
+
 .settings-dialog-footer {
   display: flex;
   margin-top: 4px;
@@ -2673,6 +2733,16 @@ input:focus-visible {
 }
 
 @media (max-width: 620px) {
+  .inline-notice {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .inline-notice-action {
+    width: 100%;
+    margin-top: 2px;
+  }
+
   .settings-dialog-footer {
     align-items: flex-start;
     flex-direction: column;

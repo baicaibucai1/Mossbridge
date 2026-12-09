@@ -19,6 +19,7 @@ import {
   getInstances,
   getServerStatus,
   inspectPack,
+  installJava,
   installPackInstance,
   isTauriRuntime,
   launchGame,
@@ -68,7 +69,12 @@ const LOADER_LABELS: Record<LoaderKind, string> = {
 };
 
 type Settings = typeof DEFAULT_SETTINGS;
-type BusyState = "preparing" | "launching" | "syncing" | null;
+type BusyState =
+  | "preparing"
+  | "launching"
+  | "syncing"
+  | "installingJava"
+  | null;
 type GamePhase = "idle" | "checking" | "launching" | "running";
 type ServerStatusPhase = "idle" | "loading" | "online" | "offline" | "unsupported";
 
@@ -242,12 +248,17 @@ export default function App() {
   const [instanceDialogError, setInstanceDialogError] = useState<string | null>(
     null,
   );
+  const [javaInstallMessage, setJavaInstallMessage] = useState<string | null>(
+    null,
+  );
+  const [javaInstallError, setJavaInstallError] = useState<string | null>(null);
   const initialSettings = useRef(loadSettings());
   const bootStartedAt = useRef(performance.now());
   const loadingMessages = useRef(loadLoadingMessages());
   const serverRequestId = useRef(0);
   const syncRequestId = useRef(0);
   const instanceOperationActive = useRef(false);
+  const javaInstallActive = useRef(false);
   const activeServerAddress =
     settings.server.trim() || DEFAULT_SERVER_ADDRESS;
   const [debouncedServerAddress, setDebouncedServerAddress] =
@@ -605,6 +616,14 @@ export default function App() {
           payload.success ? "success" : "warning",
         );
       },
+      onJavaInstall: (payload) => {
+        setJavaInstallMessage(payload.message);
+        pushActivity(
+          payload.phase === "complete" ? "preparing" : "downloading",
+          payload.message,
+          payload.phase === "complete" ? "success" : "info",
+        );
+      },
     })
       .then((cleanup) => {
         if (disposed) {
@@ -843,6 +862,62 @@ export default function App() {
       setError(message);
       pushActivity("error", message, "error");
     } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleInstallJava = async (): Promise<boolean> => {
+    if (
+      !tauriRuntime ||
+      busy ||
+      instanceBusy ||
+      phase !== "idle" ||
+      javaInstallActive.current
+    ) {
+      return false;
+    }
+
+    javaInstallActive.current = true;
+    setBusy("installingJava");
+    setJavaInstallError(null);
+    setJavaInstallMessage("正在获取 Temurin Java 21 运行时信息");
+    setError(null);
+    pushActivity("downloading", "正在安装 Temurin Java 21");
+
+    try {
+      const result = await installJava();
+      let refreshed: LauncherStatus | null = null;
+      try {
+        refreshed = await getLauncherStatus();
+      } catch {
+        // The installed path is enough to unblock the launch button even if
+        // the status refresh races with the filesystem.
+      }
+      if (refreshed) {
+        setStatus({
+          ...refreshed,
+          javaPath: refreshed.javaPath ?? result.path,
+          javaVersion: refreshed.javaVersion ?? result.version,
+          javaError: null,
+        });
+      }
+      setJavaInstallMessage(`Java ${result.version} 已安装并完成校验`);
+      pushActivity(
+        "preparing",
+        `Java ${result.version} 已就绪，可以启动游戏`,
+        "success",
+      );
+      return true;
+    } catch (reason) {
+      const message = errorMessage(reason);
+      setJavaInstallError(message);
+      setError(message);
+      setJavaInstallMessage(null);
+      pushActivity("error", message, "error");
+      return false;
+    } finally {
+      javaInstallActive.current = false;
+      setPhase("idle");
       setBusy(null);
     }
   };
@@ -1193,10 +1268,34 @@ export default function App() {
             {!javaAvailable && status && (
               <div className="inline-notice">
                 <WarningIcon />
-                <span>
-                  未检测到 Java 21。可配置 JAVA_HOME，或把 JRE 放到
-                  数据目录的 runtime 文件夹。
-                </span>
+                <div className="inline-notice-copy">
+                  <span>
+                    未检测到 Java {status.javaRequiredMajor}。
+                    {status.javaInstallSupported
+                      ? "可以由 Mossbridge 自动下载并校验 Temurin JRE。"
+                      : "请配置 JAVA_HOME 或 MOSSBRIDGE_JAVA。"}
+                  </span>
+                  {status.javaError && (
+                    <small title={status.javaError}>{status.javaError}</small>
+                  )}
+                </div>
+                {status.javaInstallSupported && (
+                  <button
+                    className="button button-secondary inline-notice-action"
+                    type="button"
+                    disabled={busy !== null || phase !== "idle" || instanceBusy}
+                    onClick={() => void handleInstallJava()}
+                  >
+                    {busy === "installingJava" ? (
+                      <>
+                        <Spinner />
+                        正在安装
+                      </>
+                    ) : (
+                      "安装 Java 21"
+                    )}
+                  </button>
+                )}
               </div>
             )}
 
@@ -1348,6 +1447,11 @@ export default function App() {
           settings={settings}
           activeInstance={activeInstance}
           status={status}
+          javaInstallBusy={busy === "installingJava"}
+          javaInstallLocked={busy !== null || instanceBusy || phase !== "idle"}
+          javaInstallMessage={javaInstallMessage}
+          javaInstallError={javaInstallError}
+          onInstallJava={handleInstallJava}
           onChange={(patch) =>
             setSettings((current) => ({ ...current, ...patch }))
           }
@@ -1520,12 +1624,22 @@ function SettingsDialog({
   settings,
   activeInstance,
   status,
+  javaInstallBusy,
+  javaInstallLocked,
+  javaInstallMessage,
+  javaInstallError,
+  onInstallJava,
   onChange,
   onClose,
 }: {
   settings: Settings;
   activeInstance: GameInstance | null;
   status: LauncherStatus | null;
+  javaInstallBusy: boolean;
+  javaInstallLocked: boolean;
+  javaInstallMessage: string | null;
+  javaInstallError: string | null;
+  onInstallJava: () => Promise<boolean>;
   onChange: (patch: Partial<Settings>) => void;
   onClose: () => void;
 }) {
@@ -1656,7 +1770,11 @@ function SettingsDialog({
           <section className="settings-section settings-environment">
             <div className="settings-section-heading">
               <h3>运行环境</h3>
-              <span>{status?.javaVersion ?? "正在检测"}</span>
+              <span>
+                {status
+                  ? (status.javaVersion ?? "未检测到 Java")
+                  : "正在检测"}
+              </span>
             </div>
             <dl>
               <div>
@@ -1674,10 +1792,47 @@ function SettingsDialog({
               <div>
                 <dt>Java</dt>
                 <dd title={status?.javaPath ?? undefined}>
-                  {status?.javaPath ?? "未检测到可用的 Java 21"}
+                  {status?.javaPath ??
+                    `未检测到可用的 Java ${status?.javaRequiredMajor ?? 21}`}
                 </dd>
               </div>
             </dl>
+            {status && !status.javaPath && (
+              <div className="settings-java-install">
+                <p>
+                  {status.javaInstallSupported
+                    ? "安装器会从 Adoptium 下载 Temurin JRE，并在解压后校验 SHA-256。"
+                    : "自动安装当前仅支持 Windows x64；请手动配置 JAVA_HOME 或 MOSSBRIDGE_JAVA。"}
+                </p>
+                {status.javaInstallSupported && (
+                  <button
+                    className="button button-secondary settings-install-button"
+                    type="button"
+                    disabled={javaInstallLocked}
+                    onClick={() => void onInstallJava()}
+                  >
+                    {javaInstallBusy ? (
+                      <>
+                        <Spinner />
+                        正在安装 Java 21
+                      </>
+                    ) : (
+                      "安装 Java 21"
+                    )}
+                  </button>
+                )}
+                {javaInstallBusy && javaInstallMessage && (
+                  <span className="settings-install-message" role="status">
+                    {javaInstallMessage}
+                  </span>
+                )}
+                {javaInstallError && (
+                  <span className="settings-install-error" role="alert">
+                    {javaInstallError}
+                  </span>
+                )}
+              </div>
+            )}
           </section>
         </div>
 

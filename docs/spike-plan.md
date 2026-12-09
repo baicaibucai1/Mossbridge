@@ -17,11 +17,13 @@
   - Tauri 2 + React 19 + Vite 8 可构建、启动并生成 NSIS 安装包
   - NSIS 安装包实测约 5.0 MiB，安装到当前用户并可启动
   - Tauri command 已向页面返回 Java、数据目录和版本状态
-- S2 Java 检测：部分完成（2026-12-08）
-  - 支持 `MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、`JAVA_HOME`、`PATH`、开发 `.tools` 和受管 runtime 目录
-  - 解析 `java -version`，只接受 Java 21+
-  - UI 缺少 Java 时禁用启动并显示提示
-  - 尚未实现 Java 运行时自动下载、注册表扫描和常见安装路径发现
+- S2 Java 检测与自动安装：已完成（2026-12-09）
+  - 支持 `MOSSBRIDGE_JAVA`（兼容 `MC_LAUNCHER_JAVA`）、受管运行时、`JAVA_HOME`、Windows 注册表、常见安装目录、`PATH` 和开发 `.tools`
+  - 受管运行时位于游戏目录之外；解析 `java -version`，只接受 Java 21+，探测带超时和输出上限
+  - UI 缺少 Java 时禁用启动并提供“安装 Java 21”入口；下载进度通过独立的 `launcher://java-install` 事件回传
+  - 自动安装使用 Adoptium Temurin JRE 21 Windows x64：API 元数据、优先清华镜像、官方 Release 回退、SHA-256/大小校验、安全 ZIP 解压和安装后 `java -version` 复验
+  - 已用真实网络下载验证：Temurin `21.0.13.1+2-LTS`；安装命令为 `target\debug\launcher-cli.exe java install --root <dir>`
+  - 边界：自动安装仅支持 Windows x64；网络受限时仍可通过 `MOSSBRIDGE_JAVA` / `JAVA_HOME` 指定 Java
 - S3 包体识别：部分完成（2026-12-08）
   - 已支持 Modrinth `.mrpack`：读取 ZIP 中央目录与 `modrinth.index.json`，还原名称、版本、Minecraft、加载器、文件、下载源和 overrides
   - 已接入实例管理 UI，可从服务端 CLI 下载或直接拖入 `.mrpack`，创建独立实例并安装客户端文件与 overrides
@@ -31,15 +33,15 @@
   - 尚未实现 CurseForge、MultiMC/Prism、完全 zip 识别以及加载器运行时安装
 - S6 Tauri 薄壳：进行中（2026-12-08）
   - 首页、设置、运行记录、准备与启动按钮已接入
-  - `launcher://stage` 与 `launcher://exited` 事件已接通
+  - `launcher://stage`、`launcher://exited` 与 `launcher://java-install` 事件已接通
   - 已生成 Windows NSIS 安装包
   - 尚未使用 `tauri-specta` 生成类型，当前手写 TypeScript 契约
 - 已知边界：
   - 当前仅验证离线用户名启动，尚未接入微软登录
   - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
   - 当前桌面端已支持独立实例目录；版本、运行库和资源文件仍共用
-  - 安装版不会打包完整 JRE，Java 自动安装尚未实现
-- 下一步：Java 自动安装，随后执行 Modrinth 安装计划并补齐其他包体格式
+  - 安装版不会打包完整 JRE，首次使用按需下载到共享 Java 目录
+- 下一步：执行 Modrinth 安装计划、补齐加载器运行时和其他包体格式
 
 ## 1. 为什么先做 Spike
 
@@ -105,12 +107,13 @@ launcher-cli auth login
 
 ### S2. Java 检测
 
-- 检测 `JAVA_HOME`、注册表、常见安装路径。
+- 检测 `MOSSBRIDGE_JAVA`、受管运行时、`JAVA_HOME`、注册表、常见安装路径和 `PATH`。
 - 执行 `java -version`，解析主版本。
 - 根据 Minecraft 版本选择 Java 8/17/21。
-- 没有合适 Java 时给出明确错误，不崩溃。
+- 没有合适 Java 时给出明确错误，并支持 Windows x64 一键安装 Temurin JRE 21。
+- 下载必须校验大小和 SHA-256，解压要拒绝路径穿越和符号链接。
 
-退出条件：在未安装 Java 的机器上，能正确报错或引导安装。
+退出条件：在未安装 Java 的机器上，能正确报错或完成自动安装并再次通过检测。
 
 ### S3. 包体识别
 

@@ -585,7 +585,7 @@ Forge installer 不属于普通包体，必须单独走受控安装流程。
 - 服务器可以在 Minecraft 端口的下一个端口提供 Mossbridge `manifest.json`，客户端据此判断“支持服务器 / 常规服务器”。
 - 客户端只对清单中的客户端文件做 SHA-256 差异检查；完全一致时允许启动，有差异时提示更新、提供一键更新并阻止绕过。
 - 服务端使用 `tools/server-cli` 生成清单和只读文件服务，文件中可以指向对象存储等外部 HTTP(S) 下载地址。
-- 客户端支持多个服务器实例：默认实例沿用 `minecraft` 目录，新实例使用 `instances/<id>` 作为独立游戏目录，`versions`、`libraries`、`assets`、`runtime` 继续共享。
+- 客户端支持多个服务器实例：默认实例沿用 `minecraft` 目录，新实例使用 `instances/<id>` 作为独立游戏目录，`versions`、`libraries`、`assets` 继续共享；受管 Java 运行时放在游戏目录之外。
 - 读取新版本 `server-pack.json`
 - 对比 managed files
 - 下载变化文件
@@ -728,6 +728,7 @@ V1 完成时，以下场景必须走通：
 | 2026-12-09 | 增加 Mossbridge 服务器同步探测 | 清单必须匹配服务器地址；支持外部下载 URL；客户端先做差异检查 |
 | 2026-12-09 | 服务端 CLI 迁移到 Rust 静态二进制 | 客户端和服务端共享 `mossbridge-protocol`；Linux 发布不再依赖 Python |
 | 2026-12-09 | 增加多服务器实例切换 | 实例拥有独立游戏目录；默认实例兼容现有 `minecraft` 数据 |
+| 2026-12-09 | 受管 Java 运行时移出游戏目录 | 自动安装 Temurin JRE 21，校验 SHA-256；避免整合包 overrides 写入可执行 Java |
 
 ## 19. 后续扩展（非 V1）
 
