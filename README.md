@@ -43,7 +43,7 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
 - `%APPDATA%\Mossbridge\instances\<instance-id>`：新建实例的独立游戏目录，只存放该服务器的 mods、config、存档、资源包等。
 - `%APPDATA%\Mossbridge\instances.json`：实例名称、服务器地址和当前实例。
 
-左侧底部的“当前实例”按钮可切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。
+左侧底部的“实例管理”入口可切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。关闭主窗口时会最小化到任务栏并在系统托盘保留入口，托盘菜单可重新打开或彻底退出。
 
 首次以 Mossbridge 启动时，如果新数据目录不存在且旧目录 `%APPDATA%\MCLauncher\minecraft` 存在，启动器会尝试将旧目录原子迁移到新位置；迁移失败时继续使用旧目录，保证已有客户端仍可启动。
 

@@ -21,6 +21,6 @@ launcher-core = { path = "../crates/launcher-core" }
 log = "0.4"
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2.13.0", features = [] }
+tauri = { version = "2.13.0", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-log = "2"

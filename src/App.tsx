@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -219,8 +220,8 @@ export default function App() {
     null,
   );
   const [bootReady, setBootReady] = useState(false);
+  const [bootMounted, setBootMounted] = useState(true);
   const [statusSettled, setStatusSettled] = useState(false);
-  const [bootMessageIndex, setBootMessageIndex] = useState(0);
   const [serverStatus, setServerStatus] = useState<ServerStatusState>({
     phase: "idle",
     data: null,
@@ -410,19 +411,6 @@ export default function App() {
   }, [activeInstance, instanceBusy, settings.server, tauriRuntime]);
 
   useEffect(() => {
-    if (bootReady) {
-      return;
-    }
-
-    const timer = window.setInterval(() => {
-      setBootMessageIndex(
-        (current) => (current + 1) % loadingMessages.current.length,
-      );
-    }, 1_350);
-    return () => window.clearInterval(timer);
-  }, [bootReady]);
-
-  useEffect(() => {
     if (!statusSettled) {
       return;
     }
@@ -452,6 +440,15 @@ export default function App() {
     const timer = window.setTimeout(() => setBootReady(true), 5_000);
     return () => window.clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    if (!bootReady) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => setBootMounted(false), 280);
+    return () => window.clearTimeout(timer);
+  }, [bootReady]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -874,21 +871,45 @@ export default function App() {
     phase !== "idle" ||
     syncBlocked ||
     !settings.username.trim();
+  const handleTitlebarMouseDown = useCallback(
+    (event: ReactMouseEvent<HTMLElement>) => {
+      if (!tauriRuntime || event.button !== 0) {
+        return;
+      }
+
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest(
+          "button, a, input, select, textarea, [data-no-drag-region]",
+        )
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      const appWindow = getCurrentWindow();
+      if (event.detail === 2) {
+        void appWindow.toggleMaximize();
+      } else {
+        void appWindow.startDragging();
+      }
+    },
+    [tauriRuntime],
+  );
 
   return (
     <div
       className={`app-shell${bootReady ? "" : " app-booting"}`}
       aria-busy={!bootReady || busy !== null}
     >
-      <header className="topbar" data-tauri-drag-region>
-        <div className="brand" data-tauri-drag-region>
-          <div className="brand-mark" aria-hidden="true" data-tauri-drag-region>
-            <img src={brandIcon} alt="" data-tauri-drag-region />
+      <header className="topbar" onMouseDown={handleTitlebarMouseDown}>
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">
+            <img src={brandIcon} alt="" />
           </div>
-          <div data-tauri-drag-region>
-            <div className="brand-name" data-tauri-drag-region>
-              Mossbridge
-            </div>
+          <div>
+            <div className="brand-name">Mossbridge</div>
           </div>
         </div>
         <WindowControls enabled={tauriRuntime} />
@@ -1393,7 +1414,9 @@ export default function App() {
             <button
               className="footer-tool"
               type="button"
-              title="更换游戏实例"
+              title={`实例管理 · ${
+                activeInstance?.name ?? status?.instanceName ?? "好友服务器"
+              }`}
               disabled={!instanceList}
               onClick={() => {
                 setInstanceDialogError(null);
@@ -1401,12 +1424,7 @@ export default function App() {
               }}
             >
               <LayersIcon />
-              <span>
-                {activeInstance?.name ??
-                  status?.instanceName ??
-                  "好友服务器"}
-              </span>
-              <small>切换</small>
+              <span>实例管理</span>
             </button>
             <button
               className="footer-tool"
@@ -1426,30 +1444,55 @@ export default function App() {
         <span>Minecraft 是 Mojang Studios 的商标，本项目与其无隶属关系。</span>
       </footer>
 
-      {!bootReady && (
+      {bootMounted && (
         <BootScreen
-          message={
-            statusSettled
-              ? "正在完成启动准备"
-              : loadingMessages.current[bootMessageIndex]
-          }
+          messages={loadingMessages.current}
+          settled={statusSettled}
+          leaving={bootReady}
         />
       )}
     </div>
   );
 }
 
-function BootScreen({ message }: { message: string }) {
+function BootScreen({
+  messages,
+  settled,
+  leaving,
+}: {
+  messages: string[];
+  settled: boolean;
+  leaving: boolean;
+}) {
+  const [messageIndex, setMessageIndex] = useState(0);
+
+  useEffect(() => {
+    if (settled || messages.length < 2) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      setMessageIndex((current) => (current + 1) % messages.length);
+    }, 1_350);
+    return () => window.clearInterval(timer);
+  }, [messages, settled]);
+
+  const message = settled
+    ? "正在完成启动准备"
+    : messages[messageIndex % messages.length] ?? "正在准备 Mossbridge";
+
   return (
     <section
-      className="boot-screen"
+      className={`boot-screen${leaving ? " is-leaving" : ""}`}
       role="status"
       aria-live="polite"
       aria-label="Mossbridge 正在启动"
     >
       <div className="boot-emblem" aria-hidden="true">
         <span className="boot-orbit" />
-        <img src={brandIcon} alt="" />
+        <span className="boot-logo">
+          <img src={brandIcon} alt="" />
+        </span>
       </div>
       <span className="boot-kicker">MOSSBRIDGE</span>
       <p className="boot-message" key={message}>
