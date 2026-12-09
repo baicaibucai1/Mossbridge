@@ -1,7 +1,5 @@
 # Mossbridge
 
-> 通向朋友的小世界
-
 面向私人 Java 版 Minecraft 服务器的 Windows 启动器。
 
 ## 当前状态
@@ -11,7 +9,7 @@
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：一体式无边框窗口、服务器状态、Java 21 检测、客户端检查/安装、Modrinth `.mrpack` 识别、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
+- 当前能力：一体式无边框窗口、服务器状态、Java 21 检测、客户端检查/安装、Modrinth `.mrpack` 识别、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
 - 安装包：`target/release/bundle/nsis/Mossbridge_0.1.0_x64-setup.exe`
 - 最后更新：2026-12-09
 
@@ -22,8 +20,8 @@
 ## 文档
 
 - [Mossbridge 架构与 V1 范围](docs/architecture.md)
+- [客户端同步协议](docs/server-sync.md)
 - [Spike 计划](docs/spike-plan.md)
-- [测试服务器访问与运维](docs/test-server.md)
 - [白底图标](docs/icon-concepts/mossbridge-icon-white.svg)
 - [黑底图标](docs/icon-concepts/mossbridge-icon-black.svg)
 
@@ -65,13 +63,41 @@ cargo build --workspace --offline
 target\debug\launcher-cli.exe doctor
 target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048 --server mcp16.rhymc.com:1083
 target\debug\launcher-cli.exe pack inspect <file.mrpack>
+target\debug\launcher-cli.exe server sync mc3.rhymc.com:35383 --root .minecraft-test
+target\debug\launcher-cli.exe server update mc3.rhymc.com:35383 --root .minecraft-test
 ```
+
+服务端 CLI 位于 [`tools/server-cli`](tools/server-cli/README.md)，是项目的正式 Rust 组件。它生成内容寻址清单、校验客户端文件并提供只读 HTTP 服务；Linux 发布产物是静态 musl 单文件，不需要 Python 或其他运行时。运行测试：
+
+```powershell
+cargo test -p mossbridge-protocol -p mossbridge-server
+```
+
+构建服务端二进制：
+
+```powershell
+cargo build -p mossbridge-server --release
+```
+
+Linux 静态发布：
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+RUSTFLAGS="-C linker=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld -C link-self-contained=yes" \
+cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
+```
+
+产物位于 `target/x86_64-unknown-linux-musl/release/mossbridge-server`，可直接复制到相同架构的 Linux 服务器。若系统已安装 `musl-gcc`，也可以把 linker 换成 `musl-gcc`。
+
+发布服务默认使用 Minecraft 游戏端口的下一个端口，例如游戏端口 `35383` 对应清单端口 `35384`。公网长期部署仍应在前面增加 HTTPS 反向代理。
 
 首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。当前使用离线用户名，不代表微软登录已经完成。
 
 启动 1.21.1 时使用 Minecraft 的 `--quickPlayMultiplayer` 参数直接连接服务器，不进入单人游戏主界面。
 
 整合包识别目前支持 Modrinth `.mrpack`，会读取 `modrinth.index.json`，解析 Minecraft/加载器版本、文件哈希、下载源、`env` 标记与 `overrides`，并拒绝路径穿越、重复路径、符号链接和 Windows 保留设备名。识别阶段不会解压或执行包内文件。
+
+服务器同步探测会优先检查 Minecraft 端口的下一个端口（HTTPS，失败后回退 HTTP，如 `35383` → `35384`）以及 `/.well-known/mossbridge.json`。清单必须声明同一个 Minecraft 服务器地址；本地 mods、配置和资源包一致时显示“Mossbridge · 已同步”，有差异时显示“需更新”，可在界面内一键下载并校验。服务端发布工具见 [tools/server-cli](tools/server-cli/README.md)。
 
 测试或迁移时可以用 `MOSSBRIDGE_HOME`（兼容 `MC_LAUNCHER_HOME`）覆盖游戏数据根目录。
 
@@ -83,4 +109,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-按 `docs/spike-plan.md` 继续完成 Java 自动安装、整合包安装/校验、CurseForge 与完全 zip 识别、微软登录和整合包导出。
+按 `docs/spike-plan.md` 继续完成 Java 自动安装、加载器安装、整合包安装/校验、CurseForge 与完全 zip 识别、微软登录和整合包导出。

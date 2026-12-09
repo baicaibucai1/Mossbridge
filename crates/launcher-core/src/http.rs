@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::{Client, Response};
+use reqwest::redirect::Policy;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -8,13 +10,29 @@ use std::thread;
 use std::time::Duration;
 
 pub fn client() -> Result<Client> {
+    client_with_timeout(Duration::from_secs(120))
+}
+
+pub fn client_with_timeout(timeout: Duration) -> Result<Client> {
+    build_client(timeout, None)
+}
+
+pub fn client_with_timeout_and_redirects(timeout: Duration, redirects: Policy) -> Result<Client> {
+    build_client(timeout, Some(redirects))
+}
+
+fn build_client(timeout: Duration, redirects: Option<Policy>) -> Result<Client> {
     let mut builder = Client::builder()
         .user_agent(format!(
             "{}/{}",
             crate::LAUNCHER_NAME,
             crate::LAUNCHER_VERSION
         ))
-        .timeout(Duration::from_secs(120));
+        .timeout(timeout);
+
+    if let Some(policy) = redirects {
+        builder = builder.redirect(policy);
+    }
 
     if let Ok(proxy) =
         std::env::var("MOSSBRIDGE_PROXY").or_else(|_| std::env::var("MC_LAUNCHER_PROXY"))
@@ -39,8 +57,16 @@ pub fn get_json<T: serde::de::DeserializeOwned>(client: &Client, url: &str) -> R
 }
 
 pub fn sha1_file(path: &Path) -> Result<String> {
+    hash_file(path, HashAlgorithm::Sha1)
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    hash_file(path, HashAlgorithm::Sha256)
+}
+
+fn hash_file(path: &Path, algorithm: HashAlgorithm) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut hasher = Sha1::new();
+    let mut hasher = FileHasher::new(algorithm);
     let mut buffer = [0_u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
@@ -49,7 +75,7 @@ pub fn sha1_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(hasher.finish())
 }
 
 pub fn download_if_needed(
@@ -59,9 +85,41 @@ pub fn download_if_needed(
     expected_sha1: Option<&str>,
     expected_size: Option<u64>,
 ) -> Result<bool> {
+    download_verified(
+        client,
+        url,
+        destination,
+        expected_sha1.map(|value| (HashAlgorithm::Sha1, value)),
+        expected_size,
+    )
+}
+
+pub fn download_if_needed_sha256(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<bool> {
+    download_verified(
+        client,
+        url,
+        destination,
+        expected_sha256.map(|value| (HashAlgorithm::Sha256, value)),
+        expected_size,
+    )
+}
+
+fn download_verified(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    expected_hash: Option<(HashAlgorithm, &str)>,
+    expected_size: Option<u64>,
+) -> Result<bool> {
     if destination.is_file() {
-        if let Some(expected) = expected_sha1 {
-            if sha1_file(destination)?.eq_ignore_ascii_case(expected) {
+        if let Some((algorithm, expected)) = expected_hash {
+            if hash_file(destination, algorithm)?.eq_ignore_ascii_case(expected) {
                 return Ok(false);
             }
         } else if let Some(expected) = expected_size {
@@ -82,7 +140,7 @@ pub fn download_if_needed(
     let mut last_error = None;
 
     for attempt in 1..=5 {
-        match download_once(client, url, &temp, expected_sha1, expected_size) {
+        match download_once(client, url, &temp, expected_hash, expected_size) {
             Ok(()) => {
                 if destination.exists() {
                     fs::remove_file(destination)
@@ -115,7 +173,7 @@ fn download_once(
     client: &Client,
     url: &str,
     destination: &Path,
-    expected_sha1: Option<&str>,
+    expected_hash: Option<(HashAlgorithm, &str)>,
     expected_size: Option<u64>,
 ) -> Result<()> {
     let mut response: Response = client
@@ -134,24 +192,34 @@ fn download_once(
 
     let mut file = File::create(destination)
         .with_context(|| format!("create temporary file {}", destination.display()))?;
-    let mut hasher = Sha1::new();
+    let mut hasher = expected_hash.map(|(algorithm, _)| FileHasher::new(algorithm));
     let mut buffer = [0_u8; 64 * 1024];
+    let mut written = 0_u64;
 
     loop {
         let read = response.read(&mut buffer)?;
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        written = written
+            .checked_add(read as u64)
+            .context("downloaded size overflow")?;
+        if expected_size.is_some_and(|expected| written > expected) {
+            bail!("response exceeds expected size for {url}");
+        }
+        if let Some(hasher) = &mut hasher {
+            hasher.update(&buffer[..read]);
+        }
         file.write_all(&buffer[..read])?;
     }
     file.flush()?;
 
-    if let Some(expected) = expected_sha1 {
-        let actual = hex::encode(hasher.finalize());
+    if let (Some(hasher), Some((algorithm, expected))) = (hasher, expected_hash) {
+        let actual = hasher.finish();
         if !actual.eq_ignore_ascii_case(expected) {
             bail!(
-                "SHA-1 mismatch for {url}: expected {}, got {}",
+                "{} mismatch for {url}: expected {}, got {}",
+                algorithm.label(),
                 expected,
                 actual
             );
@@ -170,6 +238,49 @@ fn download_once(
     }
 
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum HashAlgorithm {
+    Sha1,
+    Sha256,
+}
+
+impl HashAlgorithm {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sha1 => "SHA-1",
+            Self::Sha256 => "SHA-256",
+        }
+    }
+}
+
+enum FileHasher {
+    Sha1(Sha1),
+    Sha256(Sha256),
+}
+
+impl FileHasher {
+    fn new(algorithm: HashAlgorithm) -> Self {
+        match algorithm {
+            HashAlgorithm::Sha1 => Self::Sha1(Sha1::new()),
+            HashAlgorithm::Sha256 => Self::Sha256(Sha256::new()),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha1(hasher) => hasher.update(bytes),
+            Self::Sha256(hasher) => hasher.update(bytes),
+        }
+    }
+
+    fn finish(self) -> String {
+        match self {
+            Self::Sha1(hasher) => hex::encode(hasher.finalize()),
+            Self::Sha256(hasher) => hex::encode(hasher.finalize()),
+        }
+    }
 }
 
 fn temporary_path(destination: &Path) -> PathBuf {

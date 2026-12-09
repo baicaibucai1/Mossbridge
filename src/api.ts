@@ -47,6 +47,28 @@ export interface ServerStatus {
   favicon: string | null;
 }
 
+export interface ServerSyncStatus {
+  supported: boolean;
+  manifestUrl: string | null;
+  insecureTransport: boolean;
+  name: string | null;
+  packVersion: string | null;
+  revision: string | null;
+  minecraft: string | null;
+  loader: PackLoader | null;
+  fileCount: number;
+  missingFiles: number;
+  mismatchedFiles: number;
+  updateBytes: number;
+}
+
+export interface ServerSyncApplied {
+  revision: string;
+  updatedFiles: number;
+  skippedFiles: number;
+  downloadedBytes: number;
+}
+
 export type PackFormat = "modrinth";
 export type LoaderKind =
   | "vanilla"
@@ -170,6 +192,26 @@ export async function getServerStatus(
   }
 
   return invoke<ServerStatus>("get_server_status", { address });
+}
+
+export async function checkServerSync(
+  address: string,
+): Promise<ServerSyncStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("服务器同步检查需要在桌面应用中使用");
+  }
+
+  return invoke<ServerSyncStatus>("check_server_sync", { address });
+}
+
+export async function applyServerSync(
+  address: string,
+): Promise<ServerSyncApplied> {
+  if (!isTauriRuntime()) {
+    throw new Error("服务器同步需要在桌面应用中使用");
+  }
+
+  return invoke<ServerSyncApplied>("apply_server_sync", { address });
 }
 
 export async function launchGame(

@@ -1,0 +1,197 @@
+use anyhow::{Result, bail};
+use mossbridge_protocol::LoaderKind;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct BuildOptions {
+    pub root: PathBuf,
+    pub out: PathBuf,
+    pub name: String,
+    pub pack_version: String,
+    pub minecraft: String,
+    pub loader_kind: LoaderKind,
+    pub loader_version: String,
+    pub server: String,
+    pub links: Option<PathBuf>,
+    pub exclude: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServeOptions {
+    pub root: PathBuf,
+    pub bind: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug)]
+pub enum Command {
+    Build(BuildOptions),
+    Inspect(PathBuf, bool),
+    Serve(ServeOptions),
+    Help,
+    Version,
+}
+
+pub fn parse<I>(arguments: I) -> Result<Command>
+where
+    I: IntoIterator<Item = String>,
+{
+    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    let Some(command) = arguments.first().map(String::as_str) else {
+        return Ok(Command::Help);
+    };
+
+    match command {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-V" | "--version" | "version" => Ok(Command::Version),
+        "build" => parse_build(&arguments[1..]).map(Command::Build),
+        "inspect" => parse_inspect(&arguments[1..]),
+        "serve" => parse_serve(&arguments[1..]).map(Command::Serve),
+        other => bail!("unknown command {other:?}; run --help for usage"),
+    }
+}
+
+fn parse_build(arguments: &[String]) -> Result<BuildOptions> {
+    let mut root = None;
+    let mut out = None;
+    let mut name = "Mossbridge Server".to_string();
+    let mut pack_version = None;
+    let mut minecraft = "1.21.1".to_string();
+    let mut loader_kind = LoaderKind::Vanilla;
+    let mut loader_version = String::new();
+    let mut server = None;
+    let mut links = None;
+    let mut exclude = Vec::new();
+
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--root" => root = Some(PathBuf::from(value(arguments, &mut index, "--root")?)),
+            "--out" => out = Some(PathBuf::from(value(arguments, &mut index, "--out")?)),
+            "--name" => name = value(arguments, &mut index, "--name")?,
+            "--pack-version" => {
+                pack_version = Some(value(arguments, &mut index, "--pack-version")?)
+            }
+            "--minecraft" => minecraft = value(arguments, &mut index, "--minecraft")?,
+            "--loader-kind" => {
+                loader_kind = parse_loader(value(arguments, &mut index, "--loader-kind")?)?
+            }
+            "--loader-version" => {
+                loader_version = value(arguments, &mut index, "--loader-version")?
+            }
+            "--server" => server = Some(value(arguments, &mut index, "--server")?),
+            "--links" => links = Some(PathBuf::from(value(arguments, &mut index, "--links")?)),
+            "--exclude" => exclude.push(value(arguments, &mut index, "--exclude")?),
+            "-h" | "--help" => {
+                print!("{}", help());
+                std::process::exit(0);
+            }
+            other => bail!("unknown build option {other:?}"),
+        }
+        index += 1;
+    }
+
+    Ok(BuildOptions {
+        root: root.ok_or_else(|| anyhow::anyhow!("--root is required"))?,
+        out: out.ok_or_else(|| anyhow::anyhow!("--out is required"))?,
+        name,
+        pack_version: pack_version.ok_or_else(|| anyhow::anyhow!("--pack-version is required"))?,
+        minecraft,
+        loader_kind,
+        loader_version,
+        server: server.ok_or_else(|| anyhow::anyhow!("--server is required"))?,
+        links,
+        exclude,
+    })
+}
+
+fn parse_inspect(arguments: &[String]) -> Result<Command> {
+    let mut root = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--root" => root = Some(PathBuf::from(value(arguments, &mut index, "--root")?)),
+            "--json" => json = true,
+            "-h" | "--help" => {
+                print!("{}", help());
+                std::process::exit(0);
+            }
+            other => bail!("unknown inspect option {other:?}"),
+        }
+        index += 1;
+    }
+    Ok(Command::Inspect(
+        root.ok_or_else(|| anyhow::anyhow!("--root is required"))?,
+        json,
+    ))
+}
+
+fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
+    let mut root = None;
+    let mut bind = "0.0.0.0".to_string();
+    let mut port = 35384_u16;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--root" => root = Some(PathBuf::from(value(arguments, &mut index, "--root")?)),
+            "--bind" => bind = value(arguments, &mut index, "--bind")?,
+            "--port" => {
+                let raw = value(arguments, &mut index, "--port")?;
+                port = raw
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid --port value {raw:?}"))?;
+            }
+            "-h" | "--help" => {
+                print!("{}", help());
+                std::process::exit(0);
+            }
+            other => bail!("unknown serve option {other:?}"),
+        }
+        index += 1;
+    }
+    Ok(ServeOptions {
+        root: root.ok_or_else(|| anyhow::anyhow!("--root is required"))?,
+        bind,
+        port,
+    })
+}
+
+fn value(arguments: &[String], index: &mut usize, flag: &str) -> Result<String> {
+    *index += 1;
+    arguments
+        .get(*index)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
+}
+
+fn parse_loader(value: String) -> Result<LoaderKind> {
+    match value.to_ascii_lowercase().as_str() {
+        "vanilla" => Ok(LoaderKind::Vanilla),
+        "fabric" => Ok(LoaderKind::Fabric),
+        "quilt" => Ok(LoaderKind::Quilt),
+        "forge" => Ok(LoaderKind::Forge),
+        "neoforge" => Ok(LoaderKind::NeoForge),
+        _ => bail!(
+            "unknown loader kind {value:?}; expected vanilla, fabric, quilt, forge, or neoforge"
+        ),
+    }
+}
+
+pub fn help() -> &'static str {
+    "Mossbridge client update manifest server
+
+Usage:
+  mossbridge-server build --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]
+  mossbridge-server inspect --root <publish-dir> [--json]
+  mossbridge-server serve --root <publish-dir> [--bind 0.0.0.0] [--port 35384]
+
+Build options:
+  --name <name>                 Server display name
+  --minecraft <version>         Minecraft version, default 1.21.1
+  --loader-kind <kind>          vanilla, fabric, quilt, forge, or neoforge
+  --loader-version <version>    Loader version
+  --links <file.json>           Map client paths to external HTTP(S) URLs
+  --exclude <glob>              Exclude additional files; repeatable
+"
+}

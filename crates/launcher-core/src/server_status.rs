@@ -226,30 +226,44 @@ pub fn parse_server_address(input: &str) -> Result<(String, u16)> {
         let Some((host, remainder)) = rest.split_once(']') else {
             bail!("IPv6 服务器地址缺少右方括号");
         };
-        if host.trim().is_empty() {
-            bail!("服务器主机名为空");
-        }
+        let host = host.trim();
+        validate_server_host(host)?;
         let port = match remainder.strip_prefix(':') {
             Some(port) if !port.is_empty() => parse_port(port)?,
             Some(_) | None => 25565,
         };
-        return Ok((host.trim().to_string(), port));
+        return Ok((host.to_string(), port));
     }
 
     if let Some((host, port)) = input.rsplit_once(':')
         && !host.contains(':')
     {
-        if host.trim().is_empty() {
-            bail!("服务器主机名为空");
-        }
-        return Ok((host.trim().to_string(), parse_port(port)?));
+        let host = host.trim();
+        validate_server_host(host)?;
+        return Ok((host.to_string(), parse_port(port)?));
     }
 
     if input.contains(':') {
+        validate_server_host(input)?;
         return Ok((input.to_string(), 25565));
     }
 
+    validate_server_host(input)?;
     Ok((input.to_string(), 25565))
+}
+
+fn validate_server_host(host: &str) -> Result<()> {
+    if host.is_empty() {
+        bail!("服务器主机名为空");
+    }
+    if host.chars().any(|character| {
+        character.is_control()
+            || character.is_whitespace()
+            || matches!(character, '/' | '\\' | '?' | '#' | '@' | '[' | ']')
+    }) {
+        bail!("服务器主机名包含不可用字符：{host}");
+    }
+    Ok(())
 }
 
 fn parse_port(value: &str) -> Result<u16> {
@@ -323,6 +337,9 @@ mod tests {
             ("::1".to_string(), 25566)
         );
         assert!(parse_server_address("example.com:0").is_err());
+        assert!(parse_server_address("example.com/path:25565").is_err());
+        assert!(parse_server_address("bad host:25565").is_err());
+        assert!(parse_server_address("user@example.com:25565").is_err());
     }
 
     #[test]

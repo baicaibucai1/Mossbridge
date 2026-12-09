@@ -8,6 +8,8 @@ import {
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  applyServerSync,
+  checkServerSync,
   choosePackFile,
   getLauncherStatus,
   getServerStatus,
@@ -21,6 +23,7 @@ import {
   type PackFormat,
   type PackInspection,
   type ServerStatus,
+  type ServerSyncStatus,
   type StageKind,
   type StageLevel,
   type StagePayload,
@@ -30,6 +33,7 @@ import {
   DEFAULT_SERVER_ADDRESS,
   SERVER_ADDRESS_DEBOUNCE_MS,
   SERVER_REFRESH_INTERVAL_MS,
+  SERVER_SYNC_REFRESH_INTERVAL_MS,
   loadLoadingMessages,
 } from "./launcher-config";
 import brandIcon from "../docs/icon-concepts/mossbridge-icon-white.svg";
@@ -42,8 +46,16 @@ const DEFAULT_SETTINGS = {
   server: DEFAULT_SERVER_ADDRESS,
 };
 
+const LOADER_LABELS: Record<LoaderKind, string> = {
+  vanilla: "Vanilla",
+  fabric: "Fabric",
+  quilt: "Quilt",
+  forge: "Forge",
+  neoForge: "NeoForge",
+};
+
 type Settings = typeof DEFAULT_SETTINGS;
-type BusyState = "preparing" | "launching" | null;
+type BusyState = "preparing" | "launching" | "syncing" | null;
 type GamePhase = "idle" | "checking" | "launching" | "running";
 type ServerStatusPhase = "idle" | "loading" | "online" | "offline" | "unsupported";
 
@@ -52,6 +64,19 @@ interface ServerStatusState {
   data: ServerStatus | null;
   error: string | null;
   checkedAt: number | null;
+}
+
+type ServerSyncPhase =
+  | "probing"
+  | "unsupported"
+  | "current"
+  | "update"
+  | "error";
+
+interface ServerSyncState {
+  phase: ServerSyncPhase;
+  data: ServerSyncStatus | null;
+  error: string | null;
 }
 
 interface ActivityEntry {
@@ -175,13 +200,20 @@ export default function App() {
     error: null,
     checkedAt: null,
   });
+  const [serverSync, setServerSync] = useState<ServerSyncState>({
+    phase: "probing",
+    data: null,
+    error: null,
+  });
   const bootStartedAt = useRef(performance.now());
   const loadingMessages = useRef(loadLoadingMessages());
   const serverRequestId = useRef(0);
+  const syncRequestId = useRef(0);
   const activeServerAddress =
     settings.server.trim() || DEFAULT_SERVER_ADDRESS;
   const [debouncedServerAddress, setDebouncedServerAddress] =
     useState(activeServerAddress);
+  const serverAddressPending = activeServerAddress !== debouncedServerAddress;
   const closePackInspection = useCallback(() => setPackInspection(null), []);
 
   const pushActivity = useCallback(
@@ -336,6 +368,61 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [refreshServerStatus, tauriRuntime]);
 
+  const refreshServerSync = useCallback(async () => {
+    if (!tauriRuntime) {
+      setServerSync({
+        phase: "unsupported",
+        data: null,
+        error: null,
+      });
+      return;
+    }
+
+    const requestId = ++syncRequestId.current;
+    setServerSync((current) => ({
+      ...current,
+      phase: "probing",
+      error: null,
+    }));
+
+    try {
+      const data = await checkServerSync(debouncedServerAddress);
+      if (requestId !== syncRequestId.current) {
+        return;
+      }
+      setServerSync({
+        phase: !data.supported
+          ? "unsupported"
+          : data.missingFiles + data.mismatchedFiles > 0
+            ? "update"
+            : "current",
+        data,
+        error: null,
+      });
+    } catch (reason) {
+      if (requestId !== syncRequestId.current) {
+        return;
+      }
+      setServerSync((current) => ({
+        phase: "error",
+        data: current.data,
+        error: errorMessage(reason),
+      }));
+    }
+  }, [debouncedServerAddress, tauriRuntime]);
+
+  useEffect(() => {
+    void refreshServerSync();
+    if (!tauriRuntime) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      void refreshServerSync();
+    }, SERVER_SYNC_REFRESH_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [refreshServerSync, tauriRuntime]);
+
   useEffect(() => {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   }, [settings]);
@@ -449,7 +536,15 @@ export default function App() {
 
   const handleLaunch = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!tauriRuntime || busy || phase !== "idle") {
+    if (
+      !tauriRuntime ||
+      busy ||
+      phase !== "idle" ||
+      serverAddressPending ||
+      serverSync.phase === "probing" ||
+      serverSync.phase === "update" ||
+      serverSync.phase === "error"
+    ) {
       return;
     }
 
@@ -490,14 +585,48 @@ export default function App() {
     }
   };
 
+  const handleSync = async () => {
+    if (!tauriRuntime || busy || phase !== "idle") {
+      return;
+    }
+
+    setBusy("syncing");
+    setError(null);
+    pushActivity("downloading", "正在更新服务器客户端文件");
+
+    try {
+      const result = await applyServerSync(debouncedServerAddress);
+      pushActivity(
+        "preparing",
+        `已更新 ${result.updatedFiles} 个文件（${formatBytes(
+          result.downloadedBytes,
+        )}），跳过 ${result.skippedFiles} 个一致文件`,
+        "success",
+      );
+      await refreshServerSync();
+    } catch (reason) {
+      const message = errorMessage(reason);
+      setError(message);
+      pushActivity("error", message, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const javaAvailable = Boolean(status?.javaPath);
   const isRunning = phase === "running";
+  const syncBlocked =
+    serverAddressPending ||
+    serverSync.phase === "probing" ||
+    serverSync.phase === "update" ||
+    serverSync.phase === "error";
   const launchDisabled =
     !tauriRuntime ||
     !status ||
     !javaAvailable ||
     busy !== null ||
     phase !== "idle" ||
+    syncBlocked ||
     !settings.username.trim();
 
   return (
@@ -514,9 +643,6 @@ export default function App() {
             <div className="brand-name" data-tauri-drag-region>
               Mossbridge
             </div>
-            <div className="brand-caption" data-tauri-drag-region>
-              通向朋友的小世界
-            </div>
           </div>
         </div>
         <WindowControls enabled={tauriRuntime} />
@@ -531,7 +657,7 @@ export default function App() {
             </div>
             <h1>好友服务器</h1>
             <p className="hero-description">
-              检查环境，选好内存，启动后直接进入我们的小世界。
+              检查环境，选好内存，然后直接连接服务器。
             </p>
           </div>
 
@@ -539,13 +665,26 @@ export default function App() {
             <div className="version-row" aria-label="服务器运行环境">
               <InfoChip
                 label="Minecraft"
-                value={status?.gameVersion ?? "1.21.1"}
+                value={
+                  serverSync.data?.minecraft ??
+                  status?.gameVersion ??
+                  "1.21.1"
+                }
               />
               <InfoChip
                 label="Java"
                 value={status?.javaVersion ?? "正在检测"}
               />
-              <InfoChip label="加载器" value="Vanilla" />
+              <InfoChip
+                label="加载器"
+                value={
+                  serverSync.data?.loader
+                    ? `${LOADER_LABELS[serverSync.data.loader.kind]} ${
+                        serverSync.data.loader.version
+                      }`
+                    : "Vanilla"
+                }
+              />
               <InfoChip
                 label="状态"
                 value={
@@ -635,31 +774,128 @@ export default function App() {
                   ? `${serverStatus.data.latencyMs} ms`
                   : "— ms"}
               </span>
+              <span
+                className={`server-sync-badge sync-${serverSync.phase}`}
+                role="status"
+                aria-live="polite"
+                title={
+                  serverSync.data
+                    ? `${serverSync.data.name ?? "Mossbridge 服务器"} ${
+                        serverSync.data.packVersion ?? ""
+                      } · ${serverSync.data.fileCount} 个文件 · ${
+                        serverSync.data.manifestUrl ?? ""
+                      }`
+                    : serverSync.error ?? undefined
+                }
+              >
+                {serverSync.phase === "probing"
+                  ? "检查同步"
+                  : serverSync.phase === "unsupported"
+                    ? "常规服务器"
+                    : serverSync.phase === "current"
+                      ? "Mossbridge · 已同步"
+                      : serverSync.phase === "update"
+                        ? "Mossbridge · 需更新"
+                        : "同步检查失败"}
+              </span>
               <button
                 className={`icon-button server-refresh ${
-                  serverStatus.phase === "loading" ? "is-spinning" : ""
+                  serverStatus.phase === "loading" ||
+                  serverSync.phase === "probing"
+                    ? "is-spinning"
+                    : ""
                 }`}
                 type="button"
                 aria-label="刷新服务器状态"
                 title="刷新服务器状态"
                 disabled={
-                  !tauriRuntime || serverStatus.phase === "loading"
+                  !tauriRuntime ||
+                  serverAddressPending ||
+                  serverStatus.phase === "loading" ||
+                  serverSync.phase === "probing"
                 }
-                onClick={() => void refreshServerStatus()}
+                onClick={() => {
+                  void refreshServerStatus();
+                  void refreshServerSync();
+                }}
               >
                 <RefreshIcon />
               </button>
             </div>
           </div>
 
+          {serverSync.data?.insecureTransport && (
+            <div className="sync-notice sync-notice-info" role="status">
+              <WarningIcon />
+              <div>
+                <strong>更新源使用 HTTP</strong>
+                <span>清单和文件未加密，仅建议在可信网络使用。</span>
+              </div>
+            </div>
+          )}
+
+          {serverSync.phase === "update" && serverSync.data && (
+            <div className="sync-notice sync-notice-warning" role="status">
+              <WarningIcon />
+              <div>
+                <strong>客户端文件需要更新</strong>
+                <span>
+                  {serverSync.data.name ?? "Mossbridge 服务器"}
+                  {serverSync.data.packVersion
+                    ? ` ${serverSync.data.packVersion}`
+                    : ""}
+                  {" · "}
+                  缺失 {serverSync.data.missingFiles} 个，不一致{" "}
+                  {serverSync.data.mismatchedFiles} 个，需下载{" "}
+                  {formatBytes(serverSync.data.updateBytes)}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {serverSync.phase === "error" && (
+            <div className="sync-notice sync-notice-error" role="alert">
+              <WarningIcon />
+              <div>
+                <strong>无法完成客户端同步检查</strong>
+                <span>{serverSync.error}</span>
+              </div>
+            </div>
+          )}
+
           <form className="launch-form" onSubmit={handleLaunch}>
             <div className="launch-actions">
               <button
                 className="button button-primary"
-                type="submit"
-                disabled={launchDisabled}
+                type={
+                  serverSync.phase === "update" ||
+                  serverSync.phase === "error"
+                    ? "button"
+                    : "submit"
+                }
+                disabled={
+                  serverSync.phase === "update" ||
+                  serverSync.phase === "error"
+                    ? !tauriRuntime ||
+                      serverAddressPending ||
+                      busy !== null ||
+                      phase !== "idle"
+                    : launchDisabled
+                }
+                onClick={
+                  serverSync.phase === "update"
+                    ? () => void handleSync()
+                    : serverSync.phase === "error"
+                      ? () => void refreshServerSync()
+                      : undefined
+                }
               >
-                {busy === "launching" || phase === "launching" ? (
+                {busy === "syncing" ? (
+                  <>
+                    <Spinner />
+                    正在更新
+                  </>
+                ) : busy === "launching" || phase === "launching" ? (
                   <>
                     <Spinner />
                     正在启动
@@ -668,6 +904,21 @@ export default function App() {
                   <>
                     <Spinner />
                     游戏运行中
+                  </>
+                ) : serverSync.phase === "probing" ? (
+                  <>
+                    <Spinner />
+                    检查同步
+                  </>
+                ) : serverSync.phase === "update" ? (
+                  <>
+                    <DownloadIcon />
+                    更新客户端
+                  </>
+                ) : serverSync.phase === "error" ? (
+                  <>
+                    <RefreshIcon />
+                    重新检查
                   </>
                 ) : (
                   <>
@@ -872,7 +1123,7 @@ export default function App() {
         <BootScreen
           message={
             statusSettled
-              ? "正在打开通往小世界的门"
+              ? "正在完成启动准备"
               : loadingMessages.current[bootMessageIndex]
           }
         />
@@ -894,7 +1145,6 @@ function BootScreen({ message }: { message: string }) {
         <img src={brandIcon} alt="" />
       </div>
       <span className="boot-kicker">MOSSBRIDGE</span>
-      <h2>正在整理通往小世界的桥</h2>
       <p className="boot-message" key={message}>
         {message}
       </p>
@@ -971,14 +1221,6 @@ function WindowControls({ enabled }: { enabled: boolean }) {
 
 const FORMAT_LABELS: Record<PackFormat, string> = {
   modrinth: "Modrinth .mrpack",
-};
-
-const LOADER_LABELS: Record<LoaderKind, string> = {
-  vanilla: "Vanilla",
-  fabric: "Fabric",
-  quilt: "Quilt",
-  forge: "Forge",
-  neoForge: "NeoForge",
 };
 
 function PackDialog({

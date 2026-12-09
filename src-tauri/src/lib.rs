@@ -42,6 +42,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_launcher_status,
             commands::get_server_status,
+            commands::check_server_sync,
+            commands::apply_server_sync,
             commands::inspect_pack_file,
             commands::prepare_game,
             commands::launch_game

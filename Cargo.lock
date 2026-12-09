@@ -1888,6 +1888,7 @@ dependencies = [
  "flate2",
  "hex",
  "md-5",
+ "mossbridge-protocol",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2069,6 +2070,30 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-log",
+]
+
+[[package]]
+name = "mossbridge-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+]
+
+[[package]]
+name = "mossbridge-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "mossbridge-protocol",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
 ]
 
 [[package]]

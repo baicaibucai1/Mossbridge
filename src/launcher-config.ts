@@ -2,6 +2,7 @@ export const DEFAULT_SERVER_ADDRESS = "mcp16.rhymc.com:1083";
 
 export const BOOT_MIN_DURATION_MS = 1_100;
 export const SERVER_REFRESH_INTERVAL_MS = 60_000;
+export const SERVER_SYNC_REFRESH_INTERVAL_MS = 5 * 60_000;
 export const SERVER_ADDRESS_DEBOUNCE_MS = 650;
 
 const LOADING_MESSAGES_STORAGE_KEY = "mossbridge-loading-messages";
@@ -9,7 +10,6 @@ const LOADING_MESSAGES_STORAGE_KEY = "mossbridge-loading-messages";
 export const DEFAULT_LOADING_MESSAGES = [
   "正在挖掘泥土",
   "正在问苏打今天有没有冒泡",
-  "正在把桥搭到云后面",
   "正在检查末影人的行李箱",
   "正在给苦力怕系安全带",
   "正在寻找丢失的土豆",

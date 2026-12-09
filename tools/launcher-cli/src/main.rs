@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use launcher_core::{
-    GamePaths, LaunchConfig, detect_java, http, inspect_java, inspect_pack, install_version,
-    launch, ping_server,
+    GamePaths, LaunchConfig, apply_server_sync, check_server_sync_with_manifest, detect_java, http,
+    inspect_java, inspect_pack, install_version, launch, ping_server,
 };
 use std::collections::HashMap;
 use std::env;
@@ -80,6 +80,8 @@ fn server_command(args: &[String]) -> Result<()> {
 
     match subcommand.as_str() {
         "status" => server_status(&args[1..]),
+        "sync" => server_sync_command(&args[1..]),
+        "update" => server_update_command(&args[1..]),
         other => bail!("unknown server subcommand: {other}"),
     }
 }
@@ -99,6 +101,62 @@ fn server_status(args: &[String]) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&status).context("serialize server status")?
+    );
+    Ok(())
+}
+
+fn server_sync_command(args: &[String]) -> Result<()> {
+    let (address, remaining) = match args {
+        [address, remaining @ ..] if !address.starts_with("--") => (address.clone(), remaining),
+        _ => {
+            let flags = parse_flags(args)?;
+            let address = flags
+                .get("address")
+                .context("missing --address value for server sync")?
+                .clone();
+            print_server_sync(&address, &flags)?;
+            return Ok(());
+        }
+    };
+
+    let flags = parse_flags(remaining)?;
+    print_server_sync(&address, &flags)
+}
+
+fn print_server_sync(address: &str, flags: &HashMap<String, String>) -> Result<()> {
+    let root = PathBuf::from(flag(flags, "root", DEFAULT_ROOT));
+    let status =
+        check_server_sync_with_manifest(address, &root, flags.get("manifest").map(String::as_str))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&status).context("serialize server sync status")?
+    );
+    Ok(())
+}
+
+fn server_update_command(args: &[String]) -> Result<()> {
+    let (address, remaining) = match args {
+        [address, remaining @ ..] if !address.starts_with("--") => (address.clone(), remaining),
+        _ => {
+            let flags = parse_flags(args)?;
+            let address = flags
+                .get("address")
+                .context("missing --address value for server update")?
+                .clone();
+            return print_server_update(&address, &flags);
+        }
+    };
+
+    let flags = parse_flags(remaining)?;
+    print_server_update(&address, &flags)
+}
+
+fn print_server_update(address: &str, flags: &HashMap<String, String>) -> Result<()> {
+    let root = PathBuf::from(flag(flags, "root", DEFAULT_ROOT));
+    let applied = apply_server_sync(address, &root, flags.get("manifest").map(String::as_str))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&applied).context("serialize server update result")?
     );
     Ok(())
 }
@@ -240,6 +298,8 @@ Commands:
            [--server <host:port>] [--game-dir <dir>]
   pack inspect <file.mrpack|zip>
   server status <host:port>
+  server sync <host:port> [--root <dir>] [--manifest <url>]
+  server update <host:port> [--root <dir>] [--manifest <url>]
   run      same as launch
 
 Defaults:

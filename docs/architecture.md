@@ -5,7 +5,6 @@
 - 适用版本：V1（Windows）
 - 变更规则：关键决策变更时，同步更新本文档的“决策记录”，不要在实现中静默改变方向。
 - 产品名：Mossbridge
-- 产品口号：通向朋友的小世界
 - Tauri 应用标识：`com.mossbridge.launcher`
 
 ## 1. 产品定义
@@ -35,6 +34,7 @@ V1 只做 Windows 10/11 x64。安卓、macOS、Linux 暂不实现，但架构上
 - 整合包安装、更新、修复、导出
 - 基本设置：内存、Java、游戏目录、窗口大小、JVM 参数、语言
 - 启动后自动进入服务器
+- 客户端主动探测服务器更新清单，检查 mods、配置和资源包差异
 - 日志保留与基础错误提示
 - 核心逻辑可脱离 Tauri 独立测试
 - V1 界面只展示一个主实例，但数据模型按多实例设计
@@ -109,19 +109,19 @@ launcher-windows（Windows 平台实现）
 .
 ├─ src/                          # React + TypeScript 前端
 ├─ src-tauri/
-│  ├─ Cargo.toml                 # Rust workspace
 │  ├─ src/                       # Tauri app 与 command 层
-│  └─ crates/
-│     ├─ launcher-core/          # 领域核心，不依赖 tauri
-│     └─ launcher-windows/       # Windows 平台实现
+│  └─ capabilities/              # Tauri 权限声明
+├─ crates/
+│  ├─ launcher-core/             # 领域核心，不依赖 tauri
+│  └─ mossbridge-protocol/       # 客户端与服务端共享的清单协议和校验
 ├─ tools/
-│  └─ launcher-cli/              # 核心 spike / 调试 CLI
-├─ tests/
-│  └─ fixtures/
-│     └─ packs/                  # 小型测试包与损坏样本
+│  ├─ launcher-cli/              # 客户端核心 spike / 调试 CLI
+│  └─ server-cli/                # Rust 服务端清单生成、校验与静态发布 CLI
 ├─ docs/
 │  ├─ architecture.md
+│  ├─ server-sync.md
 │  └─ spike-plan.md
+├─ Cargo.toml                    # Rust workspace
 └─ README.md
 ```
 
@@ -582,6 +582,9 @@ Forge installer 不属于普通包体，必须单独走受控安装流程。
 
 - V1 不搭后端，`server-pack.json` 和文件放在静态站点、对象存储或 GitHub Releases。
 - 启动器只读 HTTPS 清单；需要国内速度时再接对象存储/CDN。
+- 服务器可以在 Minecraft 端口的下一个端口提供 Mossbridge `manifest.json`，客户端据此判断“支持服务器 / 常规服务器”。
+- 客户端只对清单中的客户端文件做 SHA-256 差异检查；完全一致时允许启动，有差异时提示更新、提供一键更新并阻止绕过。
+- 服务端使用 `tools/server-cli` 生成清单和只读文件服务，文件中可以指向对象存储等外部 HTTP(S) 下载地址。
 - 读取新版本 `server-pack.json`
 - 对比 managed files
 - 下载变化文件
@@ -721,6 +724,8 @@ V1 完成时，以下场景必须走通：
 | 2026-12-08 | 加载器差异收敛到 LoaderProvider | 启动引擎只认 LaunchPlan |
 | 2026-12-09 | 启动后直接进入服务器 | Minecraft 1.21.1 使用 `--quickPlayMultiplayer`，不进入主界面 |
 | 2026-12-09 | Windows 使用一体式无边框窗口 | 品牌栏承担拖动区域，并提供最小化、最大化与关闭控制 |
+| 2026-12-09 | 增加 Mossbridge 服务器同步探测 | 清单必须匹配服务器地址；支持外部下载 URL；客户端先做差异检查 |
+| 2026-12-09 | 服务端 CLI 迁移到 Rust 静态二进制 | 客户端和服务端共享 `mossbridge-protocol`；Linux 发布不再依赖 Python |
 
 ## 19. 后续扩展（非 V1）
 

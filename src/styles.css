@@ -142,14 +142,6 @@ input:focus-visible {
   white-space: nowrap;
 }
 
-.brand-caption {
-  margin-top: 1px;
-  color: var(--muted);
-  font-size: 10.5px;
-  letter-spacing: 0.04em;
-  line-height: 1.25;
-}
-
 .window-controls {
   display: flex;
   min-width: 0;
@@ -449,6 +441,67 @@ input:focus-visible {
   white-space: nowrap;
 }
 
+.server-sync-badge {
+  display: inline-flex;
+  height: 21px;
+  padding: 0 7px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.015em;
+  white-space: nowrap;
+  border: 1px solid #dde6da;
+  border-radius: 6px;
+  background: #f8fbf7;
+}
+
+.server-sync-badge::before {
+  width: 5px;
+  height: 5px;
+  content: "";
+  border-radius: 50%;
+  background: #8a978d;
+}
+
+.server-sync-badge.sync-probing::before {
+  background: #ad7700;
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.server-sync-badge.sync-current {
+  color: #2b7042;
+  border-color: #cfe4d2;
+  background: #eff8f1;
+}
+
+.server-sync-badge.sync-current::before {
+  background: #278b4d;
+  box-shadow: 0 0 0 2px rgba(39, 139, 77, 0.1);
+}
+
+.server-sync-badge.sync-update {
+  color: var(--warning);
+  border-color: #ead7ad;
+  background: var(--warning-bg);
+}
+
+.server-sync-badge.sync-update::before {
+  background: #ad7700;
+}
+
+.server-sync-badge.sync-error {
+  color: var(--danger);
+  border-color: #efd0cc;
+  background: var(--danger-bg);
+}
+
+.server-sync-badge.sync-error::before {
+  background: var(--danger);
+}
+
 .hero-server .icon-button {
   width: 26px;
   height: 26px;
@@ -611,6 +664,60 @@ input:focus-visible {
   stroke-width: 1.8;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+
+.sync-notice {
+  display: flex;
+  padding: 9px 11px;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--warning);
+  border: 1px solid #ead7ad;
+  border-radius: 9px;
+  background: var(--warning-bg);
+}
+
+.sync-notice-error {
+  color: var(--danger);
+  border-color: #efd0cc;
+  background: var(--danger-bg);
+}
+
+.sync-notice-info {
+  color: #5d675f;
+  border-color: #dfe7dc;
+  background: #f7faf5;
+}
+
+.sync-notice > svg {
+  width: 15px;
+  height: 15px;
+  margin-top: 1px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sync-notice > div {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sync-notice strong {
+  font-size: 12px;
+  font-weight: 720;
+}
+
+.sync-notice span {
+  color: var(--text-soft);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .quick-facts {
@@ -1429,15 +1536,6 @@ input:focus-visible {
   text-indent: 0.28em;
 }
 
-.boot-screen h2 {
-  margin: 0;
-  color: var(--text);
-  font-size: clamp(23px, 2.4vw, 30px);
-  font-weight: 760;
-  letter-spacing: -0.035em;
-  text-align: center;
-}
-
 .boot-message {
   min-height: 23px;
   margin: 2px 0 10px;
@@ -1941,10 +2039,6 @@ input:focus-visible {
     font-size: 13.5px;
   }
 
-  .brand-caption {
-    font-size: 10px;
-  }
-
   .window-control {
     width: 44px;
     min-height: 42px;
@@ -2189,10 +2283,6 @@ input:focus-visible {
   .topbar {
     padding-left: 14px;
     gap: 10px;
-  }
-
-  .brand-caption {
-    display: none;
   }
 
   .window-control {

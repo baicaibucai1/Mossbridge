@@ -1,8 +1,10 @@
 [workspace]
 members = [
+    "crates/mossbridge-protocol",
     "crates/launcher-core",
     "src-tauri",
     "tools/launcher-cli",
+    "tools/server-cli",
 ]
 resolver = "2"
 
@@ -28,4 +30,5 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.10"
 sha2 = "0.10"
+url = "2"
 zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }

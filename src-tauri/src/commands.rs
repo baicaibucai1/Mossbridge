@@ -164,6 +164,50 @@ pub async fn get_server_status(address: String) -> Result<launcher_core::ServerS
 }
 
 #[tauri::command]
+pub async fn check_server_sync(
+    address: String,
+    state: State<'_, AppState>,
+) -> Result<launcher_core::ServerSyncStatus, String> {
+    if address.trim().is_empty() {
+        return Err("服务器地址为空".to_string());
+    }
+
+    let game_root = state.data_root.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::check_server_sync(&address, &game_root)
+    })
+    .await
+    .map_err(|error| format!("同步检查任务失败: {error}"))?
+    .map_err(|error| format!("同步检查失败: {error:#}"))
+}
+
+#[tauri::command]
+pub async fn apply_server_sync(
+    address: String,
+    state: State<'_, AppState>,
+) -> Result<launcher_core::ServerSyncApplied, String> {
+    if address.trim().is_empty() {
+        return Err("服务器地址为空".to_string());
+    }
+
+    let state = state.inner().clone();
+    if !try_mark_busy(&state) {
+        return Err("已有任务正在进行，请等待当前操作结束".to_string());
+    }
+    let game_root = state.data_root.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        launcher_core::apply_server_sync(&address, &game_root, None)
+    })
+    .await;
+    mark_idle(&state);
+
+    match result {
+        Ok(result) => result.map_err(|error| format!("客户端更新失败: {error:#}")),
+        Err(error) => Err(format!("客户端更新任务失败: {error}")),
+    }
+}
+
+#[tauri::command]
 pub async fn prepare_game(
     app: AppHandle,
     state: State<'_, AppState>,

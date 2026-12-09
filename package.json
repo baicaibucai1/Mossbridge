@@ -2,7 +2,7 @@
   "name": "mossbridge",
   "private": true,
   "version": "0.1.0",
-  "description": "通向朋友的小世界 - Minecraft Java 私服启动器",
+  "description": "Minecraft Java 私服启动器",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",

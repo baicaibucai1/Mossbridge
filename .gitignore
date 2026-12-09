@@ -9,6 +9,7 @@
 /.playwright
 /.chrome-profile
 /.edge-profile
+/.tmp
 *.log
 *.part-*
 Thumbs.db

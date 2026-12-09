@@ -33,7 +33,7 @@
   "bundle": {
     "active": true,
     "publisher": "Mossbridge",
-    "shortDescription": "通向朋友的小世界",
+    "shortDescription": "Minecraft Java 私服启动器",
     "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",

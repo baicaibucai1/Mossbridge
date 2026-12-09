@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, bail};
+use mossbridge_protocol::validate_relative_path;
+pub use mossbridge_protocol::{LoaderKind, LoaderRef};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -21,23 +23,6 @@ const CENTRAL_DIRECTORY_SIGNATURE: u32 = 0x0201_4b50;
 #[serde(rename_all = "camelCase")]
 pub enum PackFormat {
     Modrinth,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LoaderKind {
-    Vanilla,
-    Fabric,
-    Quilt,
-    Forge,
-    NeoForge,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoaderRef {
-    pub kind: LoaderKind,
-    pub version: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -771,72 +756,6 @@ fn collect_overrides(entries: &[ArchiveEntry], root_prefix: &str) -> Result<Vec<
     }
 
     Ok(overrides)
-}
-
-fn validate_relative_path(value: &str, label: &str, allow_directory_suffix: bool) -> Result<()> {
-    if value.ends_with('/') && !allow_directory_suffix {
-        bail!("{label}不能以斜杠结尾：{value}");
-    }
-    let path = value.trim_end_matches('/');
-    if path.is_empty() {
-        bail!("{label}为空");
-    }
-    if path.starts_with('/') || path.contains('\\') {
-        bail!("{label}必须是 ZIP 内的相对路径：{value}");
-    }
-    if path.chars().any(char::is_control) {
-        bail!("{label}包含控制字符：{value}");
-    }
-
-    for segment in path.split('/') {
-        if segment.is_empty() || matches!(segment, "." | "..") {
-            bail!("{label}包含非法路径段：{value}");
-        }
-        if segment.ends_with(' ')
-            || segment.ends_with('.')
-            || segment.contains(':')
-            || segment
-                .chars()
-                .any(|character| matches!(character, '<' | '>' | '"' | '|' | '?' | '*'))
-        {
-            bail!("{label}包含 Windows 不兼容路径段：{value}");
-        }
-
-        let stem = segment
-            .split('.')
-            .next()
-            .unwrap_or(segment)
-            .trim_end_matches([' ', '.'])
-            .to_ascii_uppercase();
-        let reserved = matches!(
-            stem.as_str(),
-            "CON"
-                | "PRN"
-                | "AUX"
-                | "NUL"
-                | "CLOCK$"
-                | "CONIN$"
-                | "CONOUT$"
-                | "COM¹"
-                | "COM²"
-                | "COM³"
-                | "LPT¹"
-                | "LPT²"
-                | "LPT³"
-        ) || is_reserved_numbered_device(&stem, "COM")
-            || is_reserved_numbered_device(&stem, "LPT");
-        if reserved {
-            bail!("{label}包含 Windows 保留设备名：{value}");
-        }
-    }
-
-    Ok(())
-}
-
-fn is_reserved_numbered_device(stem: &str, prefix: &str) -> bool {
-    stem.strip_prefix(prefix).is_some_and(|suffix| {
-        suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit() && suffix != "0"
-    })
 }
 
 #[cfg(test)]
