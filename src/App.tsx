@@ -11,13 +11,19 @@ import {
   applyServerSync,
   checkServerSync,
   choosePackFile,
+  createInstance,
   getLauncherStatus,
+  getInstances,
   getServerStatus,
   inspectPack,
   isTauriRuntime,
   launchGame,
   prepareGame,
   subscribeToLauncherEvents,
+  switchInstance,
+  updateInstanceServer,
+  type GameInstance,
+  type InstanceList,
   type LauncherStatus,
   type LoaderKind,
   type PackFormat,
@@ -156,6 +162,27 @@ function shortPath(path: string | null): string {
   return `…${path.slice(-46)}`;
 }
 
+function withActiveInstance(
+  list: InstanceList,
+  next: GameInstance,
+): InstanceList {
+  const exists = list.instances.some((instance) => instance.id === next.id);
+  return {
+    ...list,
+    activeId: next.id,
+    instances: exists
+      ? list.instances.map((instance) =>
+          instance.id === next.id
+            ? { ...instance, ...next, active: true }
+            : { ...instance, active: false },
+        )
+      : [
+          ...list.instances.map((instance) => ({ ...instance, active: false })),
+          { ...next, active: true },
+        ],
+  };
+}
+
 function phaseFromStage(stage: StageKind): GamePhase | null {
   if (stage === "running") {
     return "running";
@@ -205,6 +232,14 @@ export default function App() {
     data: null,
     error: null,
   });
+  const [instanceList, setInstanceList] = useState<InstanceList | null>(null);
+  const [instanceDialogOpen, setInstanceDialogOpen] = useState(false);
+  const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
+  const [instanceBusy, setInstanceBusy] = useState(false);
+  const [instanceDialogError, setInstanceDialogError] = useState<string | null>(
+    null,
+  );
+  const initialSettings = useRef(loadSettings());
   const bootStartedAt = useRef(performance.now());
   const loadingMessages = useRef(loadLoadingMessages());
   const serverRequestId = useRef(0);
@@ -214,7 +249,19 @@ export default function App() {
   const [debouncedServerAddress, setDebouncedServerAddress] =
     useState(activeServerAddress);
   const serverAddressPending = activeServerAddress !== debouncedServerAddress;
+  const activeInstance =
+    instanceList?.instances.find(
+      (instance) => instance.id === instanceList.activeId,
+    ) ?? null;
   const closePackInspection = useCallback(() => setPackInspection(null), []);
+  const closeInstanceDialog = useCallback(
+    () => setInstanceDialogOpen(false),
+    [],
+  );
+  const closeSettingsDialog = useCallback(
+    () => setSettingsDialogOpen(false),
+    [],
+  );
 
   const pushActivity = useCallback(
     (stage: StageKind, message: string, level: StageLevel = "info") => {
@@ -262,6 +309,105 @@ export default function App() {
       cancelled = true;
     };
   }, [pushActivity, tauriRuntime]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadInstances = async () => {
+      try {
+        let list = await getInstances();
+        if (cancelled) {
+          return;
+        }
+
+        let active =
+          list.instances.find((instance) => instance.id === list.activeId) ??
+          null;
+        const savedServer = initialSettings.current.server.trim();
+        if (
+          active &&
+          list.instances.length === 1 &&
+          active.id === "default" &&
+          active.server === DEFAULT_SERVER_ADDRESS &&
+          savedServer &&
+          savedServer !== active.server
+        ) {
+          try {
+            const migrated = await updateInstanceServer(savedServer);
+            if (cancelled) {
+              return;
+            }
+            active = migrated;
+            list = {
+              ...list,
+              activeId: migrated.id,
+              instances: list.instances.map((instance) =>
+                instance.id === migrated.id ? migrated : instance,
+              ),
+            };
+          } catch {
+            // Keep the backend default; the user can edit the address again.
+          }
+        }
+
+        setInstanceList(list);
+        if (active) {
+          setSettings((current) => ({ ...current, server: active.server }));
+          setDebouncedServerAddress(active.server);
+        }
+      } catch (reason) {
+        if (!cancelled) {
+          setError(errorMessage(reason));
+        }
+      }
+    };
+
+    void loadInstances();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!tauriRuntime || !activeInstance || instanceBusy) {
+      return;
+    }
+
+    const server = settings.server.trim();
+    if (!server || server === activeInstance.server) {
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      updateInstanceServer(server)
+        .then((updated) => {
+          if (cancelled) {
+            return;
+          }
+          setInstanceList((current) =>
+            current
+              ? {
+                  ...current,
+                  instances: current.instances.map((instance) =>
+                    instance.id === updated.id ? updated : instance,
+                  ),
+                }
+              : current,
+          );
+        })
+        .catch((reason) => {
+          if (!cancelled) {
+            setError(errorMessage(reason));
+          }
+        });
+    }, SERVER_ADDRESS_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeInstance, instanceBusy, settings.server, tauriRuntime]);
 
   useEffect(() => {
     if (bootReady) {
@@ -314,7 +460,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [activeServerAddress]);
 
-  const refreshServerStatus = useCallback(async () => {
+  const refreshServerStatus = useCallback(async (addressOverride?: string) => {
     if (!tauriRuntime) {
       setServerStatus({
         phase: "unsupported",
@@ -333,7 +479,9 @@ export default function App() {
     }));
 
     try {
-      const data = await getServerStatus(debouncedServerAddress);
+      const data = await getServerStatus(
+        addressOverride?.trim() || debouncedServerAddress,
+      );
       if (requestId !== serverRequestId.current) {
         return;
       }
@@ -368,7 +516,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [refreshServerStatus, tauriRuntime]);
 
-  const refreshServerSync = useCallback(async () => {
+  const refreshServerSync = useCallback(async (addressOverride?: string) => {
     if (!tauriRuntime) {
       setServerSync({
         phase: "unsupported",
@@ -386,7 +534,9 @@ export default function App() {
     }));
 
     try {
-      const data = await checkServerSync(debouncedServerAddress);
+      const data = await checkServerSync(
+        addressOverride?.trim() || debouncedServerAddress,
+      );
       if (requestId !== syncRequestId.current) {
         return;
       }
@@ -475,7 +625,7 @@ export default function App() {
   }, [pushActivity]);
 
   const handlePrepare = async () => {
-    if (!tauriRuntime || busy || phase !== "idle") {
+    if (!tauriRuntime || busy || instanceBusy || phase !== "idle") {
       return;
     }
 
@@ -534,11 +684,104 @@ export default function App() {
     }
   };
 
+  const adoptInstance = useCallback(
+    async (next: GameInstance) => {
+      serverRequestId.current += 1;
+      syncRequestId.current += 1;
+      setSettings((current) => ({ ...current, server: next.server }));
+      setDebouncedServerAddress(next.server);
+      setServerStatus({
+        phase: "idle",
+        data: null,
+        error: null,
+        checkedAt: null,
+      });
+      setServerSync({ phase: "probing", data: null, error: null });
+      setActivities([]);
+      setReady(false);
+      setPid(null);
+      setPhase("idle");
+      setError(null);
+      void refreshServerStatus(next.server);
+      void refreshServerSync(next.server);
+      pushActivity("preparing", `已切换到实例「${next.name}」`, "success");
+
+      try {
+        setStatus(await getLauncherStatus());
+      } catch (reason) {
+        setError(errorMessage(reason));
+      }
+    },
+    [pushActivity, refreshServerStatus, refreshServerSync],
+  );
+
+  const handleSwitchInstance = async (id: string): Promise<boolean> => {
+    if (!tauriRuntime || instanceBusy) {
+      return false;
+    }
+    if (id === activeInstance?.id) {
+      setInstanceDialogOpen(false);
+      return true;
+    }
+    if (busy || phase !== "idle") {
+      setInstanceDialogError("游戏运行或任务进行中时不能切换实例");
+      return false;
+    }
+
+    setInstanceBusy(true);
+    setInstanceDialogError(null);
+    try {
+      const next = await switchInstance(id);
+      setInstanceList((current) =>
+        current ? withActiveInstance(current, next) : current,
+      );
+      await adoptInstance(next);
+      setInstanceDialogOpen(false);
+      return true;
+    } catch (reason) {
+      setInstanceDialogError(errorMessage(reason));
+      return false;
+    } finally {
+      setInstanceBusy(false);
+    }
+  };
+
+  const handleCreateInstance = async (
+    name: string,
+    server: string,
+  ): Promise<boolean> => {
+    if (!tauriRuntime || instanceBusy) {
+      return false;
+    }
+    if (busy || phase !== "idle") {
+      setInstanceDialogError("游戏运行或任务进行中时不能创建实例");
+      return false;
+    }
+
+    setInstanceBusy(true);
+    setInstanceDialogError(null);
+    try {
+      const next = await createInstance({ name, server });
+      setInstanceList((current) =>
+        current ? withActiveInstance(current, next) : current,
+      );
+      await adoptInstance(next);
+      setInstanceDialogOpen(false);
+      return true;
+    } catch (reason) {
+      setInstanceDialogError(errorMessage(reason));
+      return false;
+    } finally {
+      setInstanceBusy(false);
+    }
+  };
+
   const handleLaunch = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (
       !tauriRuntime ||
       busy ||
+      instanceBusy ||
       phase !== "idle" ||
       serverAddressPending ||
       serverSync.phase === "probing" ||
@@ -586,7 +829,7 @@ export default function App() {
   };
 
   const handleSync = async () => {
-    if (!tauriRuntime || busy || phase !== "idle") {
+    if (!tauriRuntime || busy || instanceBusy || phase !== "idle") {
       return;
     }
 
@@ -615,6 +858,8 @@ export default function App() {
 
   const javaAvailable = Boolean(status?.javaPath);
   const isRunning = phase === "running";
+  const instanceActionsLocked =
+    instanceBusy || busy !== null || phase !== "idle";
   const syncBlocked =
     serverAddressPending ||
     serverSync.phase === "probing" ||
@@ -625,6 +870,7 @@ export default function App() {
     !status ||
     !javaAvailable ||
     busy !== null ||
+    instanceBusy ||
     phase !== "idle" ||
     syncBlocked ||
     !settings.username.trim();
@@ -655,7 +901,7 @@ export default function App() {
               <span className="eyebrow-line" />
               PRIVATE SERVER
             </div>
-            <h1>好友服务器</h1>
+            <h1 title={activeInstance?.name}>{activeInstance?.name ?? "好友服务器"}</h1>
             <p className="hero-description">
               检查环境，选好内存，然后直接连接服务器。
             </p>
@@ -933,7 +1179,10 @@ export default function App() {
                 type="button"
                 onClick={handlePrepare}
                 disabled={
-                  !tauriRuntime || busy !== null || phase !== "idle"
+                  !tauriRuntime ||
+                  busy !== null ||
+                  instanceBusy ||
+                  phase !== "idle"
                 }
               >
                 {busy === "preparing" ? (
@@ -998,7 +1247,7 @@ export default function App() {
           <div className="quick-facts">
             <Fact
               icon={<FolderIcon />}
-              label="数据目录"
+              label="实例目录"
               value={shortPath(status?.dataRoot ?? null)}
               title={status?.dataRoot}
             />
@@ -1112,10 +1361,68 @@ export default function App() {
         />
       )}
 
+      {instanceDialogOpen && instanceList && (
+        <InstanceDialog
+          list={instanceList}
+          busy={instanceActionsLocked}
+          error={instanceDialogError}
+          busyMessage={
+            busy || phase !== "idle" ? "游戏或任务进行中时不能切换实例" : undefined
+          }
+          onSwitch={handleSwitchInstance}
+          onCreate={handleCreateInstance}
+          onClose={closeInstanceDialog}
+        />
+      )}
+
+      {settingsDialogOpen && (
+        <SettingsDialog
+          settings={settings}
+          activeInstance={activeInstance}
+          status={status}
+          onChange={(patch) =>
+            setSettings((current) => ({ ...current, ...patch }))
+          }
+          onClose={closeSettingsDialog}
+        />
+      )}
+
       <footer className="footer">
-        <span>
-          Mossbridge {status?.launcherVersion ?? "0.1.0"} · 非官方私人服务器客户端
-        </span>
+        <div className="footer-left">
+          <div className="footer-tools" role="group" aria-label="快捷操作">
+            <button
+              className="footer-tool"
+              type="button"
+              title="更换游戏实例"
+              disabled={!instanceList}
+              onClick={() => {
+                setInstanceDialogError(null);
+                setInstanceDialogOpen(true);
+              }}
+            >
+              <LayersIcon />
+              <span>
+                {activeInstance?.name ??
+                  status?.instanceName ??
+                  "好友服务器"}
+              </span>
+              <small>切换</small>
+            </button>
+            <button
+              className="footer-tool"
+              type="button"
+              title="打开设置"
+              onClick={() => setSettingsDialogOpen(true)}
+            >
+              <GearIcon />
+              <span>设置</span>
+            </button>
+          </div>
+          <span className="footer-version">
+            Mossbridge {status?.launcherVersion ?? "0.1.0"} ·
+            非官方私人服务器客户端
+          </span>
+        </div>
         <span>Minecraft 是 Mojang Studios 的商标，本项目与其无隶属关系。</span>
       </footer>
 
@@ -1215,6 +1522,370 @@ function WindowControls({ enabled }: { enabled: boolean }) {
           <path d="m2.2 2.2 7.6 7.6M9.8 2.2 2.2 9.8" />
         </svg>
       </button>
+    </div>
+  );
+}
+
+function SettingsDialog({
+  settings,
+  activeInstance,
+  status,
+  onChange,
+  onClose,
+}: {
+  settings: Settings;
+  activeInstance: GameInstance | null;
+  status: LauncherStatus | null;
+  onChange: (patch: Partial<Settings>) => void;
+  onClose: () => void;
+}) {
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeButtonRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [onClose]);
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <section
+        className="instance-dialog settings-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-dialog-title"
+      >
+        <header className="instance-dialog-header">
+          <div>
+            <span className="instance-dialog-kicker">PREFERENCES</span>
+            <h2 id="settings-dialog-title">设置</h2>
+            <p>
+              {activeInstance
+                ? `当前实例：${activeInstance.name}`
+                : "调整账户、服务器与运行内存"}
+            </p>
+          </div>
+          <button
+            ref={closeButtonRef}
+            className="pack-dialog-close"
+            type="button"
+            aria-label="关闭设置"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </header>
+
+        <div className="settings-dialog-body">
+          <section className="settings-section">
+            <div className="settings-section-heading">
+              <h3>游戏账户</h3>
+              <span>离线模式</span>
+            </div>
+            <label className="settings-field">
+              <span>游戏用户名</span>
+              <input
+                type="text"
+                value={settings.username}
+                maxLength={16}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) =>
+                  onChange({ username: event.target.value })
+                }
+              />
+              <small>用于多人服务器识别的本地昵称，修改后下次启动生效。</small>
+            </label>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-section-heading">
+              <h3>服务器</h3>
+              <span>仅当前实例</span>
+            </div>
+            <label className="settings-field">
+              <span>服务器地址</span>
+              <input
+                type="text"
+                value={settings.server}
+                maxLength={255}
+                placeholder={DEFAULT_SERVER_ADDRESS}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => onChange({ server: event.target.value })}
+              />
+              <small>切换实例时会保留各自的服务器地址与游戏文件。</small>
+            </label>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-section-heading">
+              <h3>运行内存</h3>
+              <output htmlFor="settings-memory">
+                {settings.memoryMb} MB
+              </output>
+            </div>
+            <input
+              id="settings-memory"
+              className="settings-range"
+              type="range"
+              min={512}
+              max={8192}
+              step={512}
+              value={settings.memoryMb}
+              aria-valuetext={`${settings.memoryMb} MB`}
+              onChange={(event) =>
+                onChange({ memoryMb: Number(event.target.value) })
+              }
+            />
+            <div className="settings-range-labels" aria-hidden="true">
+              <span>512 MB</span>
+              <span>8 GB</span>
+            </div>
+          </section>
+
+          <section className="settings-section settings-environment">
+            <div className="settings-section-heading">
+              <h3>运行环境</h3>
+              <span>{status?.javaVersion ?? "正在检测"}</span>
+            </div>
+            <dl>
+              <div>
+                <dt>实例目录</dt>
+                <dd title={activeInstance?.gameRoot ?? status?.dataRoot}>
+                  {activeInstance?.gameRoot ?? status?.dataRoot ?? "尚未就绪"}
+                </dd>
+              </div>
+              <div>
+                <dt>共享文件</dt>
+                <dd title={status?.installRoot}>
+                  {status?.installRoot ?? "尚未就绪"}
+                </dd>
+              </div>
+              <div>
+                <dt>Java</dt>
+                <dd title={status?.javaPath ?? undefined}>
+                  {status?.javaPath ?? "未检测到可用的 Java 21"}
+                </dd>
+              </div>
+            </dl>
+          </section>
+        </div>
+
+        <footer className="settings-dialog-footer">
+          <span>更改会自动保存，并在下次启动时生效。</span>
+          <button
+            className="button button-primary"
+            type="button"
+            onClick={onClose}
+          >
+            完成
+          </button>
+        </footer>
+      </section>
+    </div>
+  );
+}
+
+function InstanceDialog({
+  list,
+  busy,
+  error,
+  busyMessage,
+  onSwitch,
+  onCreate,
+  onClose,
+}: {
+  list: InstanceList;
+  busy: boolean;
+  error: string | null;
+  busyMessage?: string;
+  onSwitch: (id: string) => Promise<boolean>;
+  onCreate: (name: string, server: string) => Promise<boolean>;
+  onClose: () => void;
+}) {
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const [name, setName] = useState("");
+  const [server, setServer] = useState("");
+  const active =
+    list.instances.find((instance) => instance.id === list.activeId) ?? null;
+
+  useEffect(() => {
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeButtonRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [onClose]);
+
+  const handleCreate = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmedName = name.trim();
+    const trimmedServer = server.trim();
+    if (!busy && trimmedName && trimmedServer) {
+      void onCreate(trimmedName, trimmedServer);
+    }
+  };
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <section
+        className="instance-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="instance-dialog-title"
+      >
+        <header className="instance-dialog-header">
+          <div>
+            <span className="instance-dialog-kicker">GAME INSTANCES</span>
+            <h2 id="instance-dialog-title">更换实例</h2>
+            <p>每个实例拥有独立的服务器地址和游戏文件。</p>
+          </div>
+          <button
+            ref={closeButtonRef}
+            className="pack-dialog-close"
+            type="button"
+            aria-label="关闭实例选择"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </header>
+
+        {busyMessage && (
+          <div className="instance-dialog-notice" role="status">
+            <Spinner />
+            <span>{busyMessage}</span>
+          </div>
+        )}
+
+        <div className="instance-list" aria-label="已有实例">
+          {list.instances.map((instance) => {
+            const isActive = instance.id === list.activeId;
+            return (
+              <button
+                className={`instance-row${isActive ? " is-active" : ""}`}
+                type="button"
+                key={instance.id}
+                disabled={busy}
+                title={instance.gameRoot}
+                onClick={() => void onSwitch(instance.id)}
+              >
+                <span className="instance-row-mark" aria-hidden="true">
+                  {instance.name.trim().slice(0, 1).toUpperCase() || "M"}
+                </span>
+                <span className="instance-row-copy">
+                  <strong>{instance.name}</strong>
+                  <span>{instance.server}</span>
+                </span>
+                {isActive ? (
+                  <span className="instance-active-badge">当前</span>
+                ) : (
+                  <ChevronRightIcon />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <form className="instance-create" onSubmit={handleCreate}>
+          <div className="instance-create-heading">
+            <div>
+              <h3>新建实例</h3>
+              <p>用于另一个服务器，文件不会与现有实例混用。</p>
+            </div>
+            <span>{list.instances.length} / 32</span>
+          </div>
+          <div className="instance-create-grid">
+            <label>
+              <span>实例名称</span>
+              <input
+                type="text"
+                value={name}
+                maxLength={40}
+                placeholder={`例如：${active?.name ?? "朋友的新服"}`}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy}
+                onChange={(event) => setName(event.target.value)}
+              />
+            </label>
+            <label>
+              <span>服务器地址</span>
+              <input
+                type="text"
+                value={server}
+                maxLength={255}
+                placeholder="play.example.com:25565"
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy}
+                onChange={(event) => setServer(event.target.value)}
+              />
+            </label>
+          </div>
+          <button
+            className="button button-primary instance-create-submit"
+            type="submit"
+            disabled={busy || !name.trim() || !server.trim()}
+          >
+            {busy ? (
+              <>
+                <Spinner />
+                正在处理
+              </>
+            ) : (
+              <>
+                <PlusIcon />
+                创建并切换
+              </>
+            )}
+          </button>
+        </form>
+
+        {error && (
+          <div className="instance-dialog-error" role="alert">
+            <WarningIcon />
+            <span>{error}</span>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
@@ -1549,6 +2220,40 @@ function GlobeIcon() {
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <circle cx="12" cy="12" r="8.5" />
       <path d="M3.8 9h16.4M3.8 15h16.4M12 3.5c2.2 2.3 3.3 5.1 3.3 8.5S14.2 18.2 12 20.5M12 3.5C9.8 5.8 8.7 8.6 8.7 12s1.1 6.2 3.3 8.5" />
+    </svg>
+  );
+}
+
+function LayersIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="m12 3 8 4.5-8 4.5-8-4.5L12 3Z" />
+      <path d="m4 12 8 4.5 8-4.5M4 16.5 12 21l8-4.5" />
+    </svg>
+  );
+}
+
+function GearIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="3.1" />
+      <path d="M19.2 13.7a7.7 7.7 0 0 0 0-3.4l2-1.5-2-3.4-2.4 1a7.6 7.6 0 0 0-3-1.7L13.5 2h-4l-.3 2.7a7.6 7.6 0 0 0-3 1.7l-2.4-1-2 3.4 2 1.5a7.7 7.7 0 0 0 0 3.4l-2 1.5 2 3.4 2.4-1a7.6 7.6 0 0 0 3 1.7l.3 2.7h4l.3-2.7a7.6 7.6 0 0 0 3-1.7l2.4 1 2-3.4-2-1.5Z" />
+    </svg>
+  );
+}
+
+function ChevronRightIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="m9 6 6 6-6 6" />
+    </svg>
+  );
+}
+
+function PlusIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 5v14M5 12h14" />
     </svg>
   );
 }

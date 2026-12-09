@@ -11,6 +11,10 @@ declare global {
 export interface LauncherStatus {
   launcherVersion: string;
   dataRoot: string;
+  installRoot: string;
+  instanceId: string;
+  instanceName: string;
+  instanceServer: string;
   javaPath: string | null;
   javaVersion: string | null;
   gameVersion: string;
@@ -20,6 +24,26 @@ export interface PreparedGame {
   installed: boolean;
   version: string;
   dataRoot: string;
+  installRoot: string;
+}
+
+export interface GameInstance {
+  id: string;
+  name: string;
+  server: string;
+  gameRoot: string;
+  active: boolean;
+}
+
+export interface InstanceList {
+  activeId: string;
+  installRoot: string;
+  instances: GameInstance[];
+}
+
+export interface CreateInstanceRequest {
+  name: string;
+  server: string;
 }
 
 export interface LaunchRequest {
@@ -131,9 +155,27 @@ interface LauncherEventHandlers {
 const demoStatus: LauncherStatus = {
   launcherVersion: "0.1.0",
   dataRoot: "浏览器预览模式",
+  installRoot: "浏览器预览模式",
+  instanceId: "default",
+  instanceName: "好友服务器",
+  instanceServer: "mcp16.rhymc.com:1083",
   javaPath: null,
   javaVersion: null,
   gameVersion: "1.21.1",
+};
+
+const demoInstances: InstanceList = {
+  activeId: "default",
+  installRoot: "浏览器预览模式",
+  instances: [
+    {
+      id: "default",
+      name: "好友服务器",
+      server: "mcp16.rhymc.com:1083",
+      gameRoot: "浏览器预览模式",
+      active: true,
+    },
+  ],
 };
 
 export function isTauriRuntime(): boolean {
@@ -146,6 +188,45 @@ export async function getLauncherStatus(): Promise<LauncherStatus> {
   }
 
   return invoke<LauncherStatus>("get_launcher_status");
+}
+
+export async function getInstances(): Promise<InstanceList> {
+  if (!isTauriRuntime()) {
+    return demoInstances;
+  }
+
+  return invoke<InstanceList>("get_instances");
+}
+
+export async function switchInstance(id: string): Promise<GameInstance> {
+  if (!isTauriRuntime()) {
+    throw new Error("切换实例需要在桌面应用中使用");
+  }
+
+  return invoke<GameInstance>("switch_instance", { id });
+}
+
+export async function createInstance(
+  request: CreateInstanceRequest,
+): Promise<GameInstance> {
+  if (!isTauriRuntime()) {
+    throw new Error("创建实例需要在桌面应用中使用");
+  }
+
+  return invoke<GameInstance>("create_instance", { request });
+}
+
+export async function updateInstanceServer(
+  server: string,
+): Promise<GameInstance> {
+  if (!isTauriRuntime()) {
+    return {
+      ...demoInstances.instances[0],
+      server,
+    };
+  }
+
+  return invoke<GameInstance>("update_instance_server", { server });
 }
 
 export async function prepareGame(): Promise<PreparedGame> {

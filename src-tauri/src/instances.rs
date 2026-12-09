@@ -1,0 +1,487 @@
+use anyhow::{Context, Result, bail};
+use launcher_core::parse_server_address;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_SERVER_ADDRESS: &str = "mcp16.rhymc.com:1083";
+
+const STORE_VERSION: u32 = 1;
+const DEFAULT_INSTANCE_ID: &str = "default";
+const MAX_INSTANCE_NAME_CHARS: usize = 40;
+const MAX_INSTANCES: usize = 32;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceRecord {
+    id: String,
+    name: String,
+    server: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceStore {
+    version: u32,
+    active_id: String,
+    instances: Vec<InstanceRecord>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveInstance {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub game_root: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceView {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub game_root: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceList {
+    pub active_id: String,
+    pub install_root: String,
+    pub instances: Vec<InstanceView>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInstanceRequest {
+    pub name: String,
+    pub server: String,
+}
+
+pub struct InstanceManager {
+    store_path: PathBuf,
+    instances_root: PathBuf,
+    install_root: PathBuf,
+    store: InstanceStore,
+}
+
+impl InstanceManager {
+    pub fn load(install_root: PathBuf, default_server: &str) -> Result<Self> {
+        let install_root = std::path::absolute(&install_root)
+            .with_context(|| format!("resolve install root {}", install_root.display()))?;
+        let base = install_root
+            .parent()
+            .context("install root has no parent directory")?;
+        let store_path = base.join("instances.json");
+        let instances_root = base.join("instances");
+        fs::create_dir_all(&instances_root)
+            .with_context(|| format!("create instances directory {}", instances_root.display()))?;
+
+        let store = match read_store(&store_path) {
+            Ok(Some(store)) => store,
+            Ok(None) => InstanceStore {
+                version: STORE_VERSION,
+                active_id: DEFAULT_INSTANCE_ID.to_string(),
+                instances: vec![InstanceRecord {
+                    id: DEFAULT_INSTANCE_ID.to_string(),
+                    name: "好友服务器".to_string(),
+                    server: default_server.to_string(),
+                }],
+            },
+            Err(error) => {
+                let backup = corrupt_backup_path(&store_path);
+                let _ = fs::rename(&store_path, &backup);
+                log::warn!(
+                    "instance store {} is unreadable: {error:#}; backed up to {} and starting fresh",
+                    store_path.display(),
+                    backup.display()
+                );
+                InstanceStore {
+                    version: STORE_VERSION,
+                    active_id: DEFAULT_INSTANCE_ID.to_string(),
+                    instances: vec![InstanceRecord {
+                        id: DEFAULT_INSTANCE_ID.to_string(),
+                        name: "好友服务器".to_string(),
+                        server: default_server.to_string(),
+                    }],
+                }
+            }
+        };
+
+        let mut manager = Self {
+            store_path,
+            instances_root,
+            install_root,
+            store,
+        };
+        manager.normalize(default_server)?;
+        manager.ensure_roots()?;
+        manager.persist()?;
+        Ok(manager)
+    }
+
+    pub fn list(&self) -> InstanceList {
+        InstanceList {
+            active_id: self.store.active_id.clone(),
+            install_root: self.install_root.to_string_lossy().into_owned(),
+            instances: self
+                .store
+                .instances
+                .iter()
+                .map(|instance| self.view(instance))
+                .collect(),
+        }
+    }
+
+    pub fn active(&self) -> Result<ActiveInstance> {
+        let record = self.active_record()?;
+        Ok(ActiveInstance {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            server: record.server.clone(),
+            game_root: self.game_root_for(&record.id),
+        })
+    }
+
+    pub fn active_view(&self) -> Result<InstanceView> {
+        let record = self.active_record()?;
+        Ok(self.view(record))
+    }
+
+    pub fn switch(&mut self, id: &str) -> Result<InstanceView> {
+        let id = id.trim();
+        if !self
+            .store
+            .instances
+            .iter()
+            .any(|instance| instance.id == id)
+        {
+            bail!("实例不存在：{id}");
+        }
+        self.store.active_id = id.to_string();
+        let root = self.game_root_for(id);
+        fs::create_dir_all(&root)
+            .with_context(|| format!("create instance directory {}", root.display()))?;
+        self.persist()?;
+        self.active_view()
+    }
+
+    pub fn create(&mut self, name: &str, server: &str) -> Result<InstanceView> {
+        if self.store.instances.len() >= MAX_INSTANCES {
+            bail!("最多只能创建 {MAX_INSTANCES} 个实例");
+        }
+        let name = validate_name(name)?;
+        let server = validate_server(server)?;
+        let id = self.next_instance_id();
+        let root = self.game_root_for(&id);
+        fs::create_dir_all(&root)
+            .with_context(|| format!("create instance directory {}", root.display()))?;
+
+        let record = InstanceRecord {
+            id: id.clone(),
+            name,
+            server,
+        };
+        self.store.instances.push(record);
+        self.store.active_id = id;
+        if let Err(error) = self.persist() {
+            self.store.instances.pop();
+            let _ = fs::remove_dir_all(&root);
+            return Err(error);
+        }
+        self.active_view()
+    }
+
+    pub fn update_server(&mut self, server: &str) -> Result<InstanceView> {
+        let server = validate_server(server)?;
+        let active_id = self.store.active_id.clone();
+        let record = self
+            .store
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == active_id)
+            .context("active instance is missing")?;
+        record.server = server;
+        self.persist()?;
+        self.active_view()
+    }
+
+    fn normalize(&mut self, default_server: &str) -> Result<()> {
+        if self.store.version != STORE_VERSION {
+            bail!(
+                "unsupported instance store version {}; expected {STORE_VERSION}",
+                self.store.version
+            );
+        }
+        if self.store.instances.is_empty() {
+            bail!("instance store contains no instances");
+        }
+
+        let mut seen = HashSet::with_capacity(self.store.instances.len());
+        for instance in &mut self.store.instances {
+            validate_id(&instance.id)?;
+            if !seen.insert(instance.id.clone()) {
+                bail!("duplicate instance id: {}", instance.id);
+            }
+            instance.name =
+                validate_name(&instance.name).unwrap_or_else(|_| format!("服务器 {}", instance.id));
+            instance.server =
+                validate_server(&instance.server).unwrap_or_else(|_| default_server.to_string());
+        }
+
+        if !self
+            .store
+            .instances
+            .iter()
+            .any(|instance| instance.id == self.store.active_id)
+        {
+            self.store.active_id = self.store.instances[0].id.clone();
+        }
+        Ok(())
+    }
+
+    fn ensure_roots(&self) -> Result<()> {
+        fs::create_dir_all(&self.install_root)
+            .with_context(|| format!("create install root {}", self.install_root.display()))?;
+        fs::create_dir_all(&self.instances_root).with_context(|| {
+            format!(
+                "create instances directory {}",
+                self.instances_root.display()
+            )
+        })?;
+        for instance in &self.store.instances {
+            let root = self.game_root_for(&instance.id);
+            fs::create_dir_all(&root)
+                .with_context(|| format!("create instance directory {}", root.display()))?;
+        }
+        Ok(())
+    }
+
+    fn active_record(&self) -> Result<&InstanceRecord> {
+        self.store
+            .instances
+            .iter()
+            .find(|instance| instance.id == self.store.active_id)
+            .context("active instance is missing")
+    }
+
+    fn view(&self, instance: &InstanceRecord) -> InstanceView {
+        InstanceView {
+            id: instance.id.clone(),
+            name: instance.name.clone(),
+            server: instance.server.clone(),
+            game_root: self
+                .game_root_for(&instance.id)
+                .to_string_lossy()
+                .into_owned(),
+            active: instance.id == self.store.active_id,
+        }
+    }
+
+    fn game_root_for(&self, id: &str) -> PathBuf {
+        if id == DEFAULT_INSTANCE_ID {
+            self.install_root.clone()
+        } else {
+            self.instances_root.join(id)
+        }
+    }
+
+    fn next_instance_id(&self) -> String {
+        let started = unix_nanos();
+        let mut attempt = 0_u128;
+        loop {
+            let id = format!("instance-{:x}", started.saturating_add(attempt));
+            if !self
+                .store
+                .instances
+                .iter()
+                .any(|instance| instance.id == id)
+            {
+                return id;
+            }
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
+    fn persist(&self) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.store).context("serialize instance store")?;
+        let temporary = self.store_path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            unix_nanos()
+        ));
+        let result = (|| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .with_context(|| format!("create {}", temporary.display()))?;
+            file.write_all(&bytes)
+                .with_context(|| format!("write {}", temporary.display()))?;
+            file.write_all(b"\n")
+                .with_context(|| format!("write {}", temporary.display()))?;
+            file.sync_all()
+                .with_context(|| format!("sync {}", temporary.display()))?;
+            fs::rename(&temporary, &self.store_path).with_context(|| {
+                format!(
+                    "move {} to {}",
+                    temporary.display(),
+                    self.store_path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+}
+
+fn read_store(path: &Path) -> Result<Option<InstanceStore>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let store =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(store))
+}
+
+fn validate_id(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        bail!("invalid instance id: {value}");
+    }
+    Ok(())
+}
+
+fn validate_name(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("实例名称不能为空");
+    }
+    if value.chars().count() > MAX_INSTANCE_NAME_CHARS {
+        bail!("实例名称不能超过 {MAX_INSTANCE_NAME_CHARS} 个字符");
+    }
+    if value.chars().any(char::is_control) {
+        bail!("实例名称包含不可用字符");
+    }
+    Ok(value.to_string())
+}
+
+fn validate_server(value: &str) -> Result<String> {
+    let value = value.trim();
+    parse_server_address(value).with_context(|| format!("服务器地址无效：{value}"))?;
+    if value.len() > 255 {
+        bail!("服务器地址过长");
+    }
+    Ok(value.to_string())
+}
+
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("json.corrupt-{}", unix_nanos()))
+}
+
+fn unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_SERVER_ADDRESS, InstanceManager};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TemporaryDirectory(PathBuf);
+
+    impl TemporaryDirectory {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "mossbridge-instances-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn install_root(&self) -> PathBuf {
+            self.0.join("minecraft")
+        }
+    }
+
+    impl Drop for TemporaryDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn creates_switches_and_persists_instances() {
+        let temporary = TemporaryDirectory::new("persist");
+        let install_root = temporary.install_root();
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+
+        let initial = manager.list();
+        assert_eq!(initial.instances.len(), 1);
+        assert_eq!(initial.active_id, "default");
+        assert_eq!(
+            initial.instances[0].game_root,
+            install_root.to_string_lossy()
+        );
+
+        let created = manager
+            .create("第二服务器", "play.example.com:25566")
+            .unwrap();
+        assert!(created.active);
+        assert_eq!(created.name, "第二服务器");
+        let created_root = PathBuf::from(&created.game_root);
+        assert!(created_root.is_dir());
+        assert!(!created_root.starts_with(&install_root));
+        assert_eq!(
+            created_root
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str()),
+            Some("instances")
+        );
+
+        manager.switch("default").unwrap();
+        assert_eq!(manager.active().unwrap().id, "default");
+
+        let mut reloaded = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
+        assert_eq!(reloaded.list().instances.len(), 2);
+        assert_eq!(reloaded.active().unwrap().id, "default");
+        reloaded.update_server("new.example.com:25567").unwrap();
+        assert_eq!(reloaded.active().unwrap().server, "new.example.com:25567");
+    }
+
+    #[test]
+    fn rejects_invalid_servers_and_names() {
+        let temporary = TemporaryDirectory::new("validation");
+        let mut manager =
+            InstanceManager::load(temporary.install_root(), DEFAULT_SERVER_ADDRESS).unwrap();
+
+        assert!(manager.create("", "play.example.com").is_err());
+        assert!(manager.create("服务器", "").is_err());
+        assert!(manager.create("服务器", "bad host").is_err());
+    }
+}

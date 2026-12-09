@@ -1,3 +1,4 @@
+use crate::instances::{CreateInstanceRequest, InstanceList, InstanceView};
 use crate::{AppState, mark_idle, try_mark_busy};
 use launcher_core::{
     GamePaths, LaunchConfig, LoaderRef, PackFormat, detect_java, http, inspect_pack,
@@ -15,6 +16,10 @@ const REQUIRED_JAVA_MAJOR: u32 = 21;
 pub struct LauncherStatus {
     launcher_version: String,
     data_root: String,
+    install_root: String,
+    instance_id: String,
+    instance_name: String,
+    instance_server: String,
     java_path: Option<String>,
     java_version: Option<String>,
     game_version: String,
@@ -26,6 +31,7 @@ pub struct PreparedGame {
     installed: bool,
     version: String,
     data_root: String,
+    install_root: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -78,8 +84,18 @@ struct ExitedPayload {
 }
 
 #[tauri::command]
-pub fn get_launcher_status(app: AppHandle, state: State<'_, AppState>) -> LauncherStatus {
-    let java = detect_java(&java_roots(&app, &state.data_root), REQUIRED_JAVA_MAJOR).ok();
+pub fn get_launcher_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LauncherStatus, String> {
+    let instance = state
+        .active_instance()
+        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
+    let java = detect_java(
+        &java_roots(&app, &state.install_root, &instance.game_root),
+        REQUIRED_JAVA_MAJOR,
+    )
+    .ok();
     log::info!(
         "launcher status requested: java={}",
         java.as_ref()
@@ -87,15 +103,65 @@ pub fn get_launcher_status(app: AppHandle, state: State<'_, AppState>) -> Launch
             .unwrap_or_else(|| "missing".to_string())
     );
 
-    LauncherStatus {
+    Ok(LauncherStatus {
         launcher_version: env!("CARGO_PKG_VERSION").to_string(),
-        data_root: state.data_root.to_string_lossy().into_owned(),
+        data_root: instance.game_root.to_string_lossy().into_owned(),
+        install_root: state.install_root.to_string_lossy().into_owned(),
+        instance_id: instance.id,
+        instance_name: instance.name,
+        instance_server: instance.server,
         java_path: java
             .as_ref()
             .map(|runtime| runtime.path.to_string_lossy().into_owned()),
         java_version: java.map(|runtime| runtime.version),
         game_version: GAME_VERSION.to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn get_instances(state: State<'_, AppState>) -> Result<InstanceList, String> {
+    state
+        .list_instances()
+        .map_err(|error| format!("读取实例列表失败: {error:#}"))
+}
+
+#[tauri::command]
+pub fn switch_instance(id: String, state: State<'_, AppState>) -> Result<InstanceView, String> {
+    if id.trim().is_empty() {
+        return Err("实例 ID 为空".to_string());
     }
+
+    let state = state.inner().clone();
+    if !try_mark_busy(&state) {
+        return Err("已有任务正在进行，请等待游戏退出或当前操作结束".to_string());
+    }
+    let result = state.switch_instance(id.trim());
+    mark_idle(&state);
+    result.map_err(|error| format!("切换实例失败: {error:#}"))
+}
+
+#[tauri::command]
+pub fn create_instance(
+    request: CreateInstanceRequest,
+    state: State<'_, AppState>,
+) -> Result<InstanceView, String> {
+    let state = state.inner().clone();
+    if !try_mark_busy(&state) {
+        return Err("已有任务正在进行，请等待游戏退出或当前操作结束".to_string());
+    }
+    let result = state.create_instance(&request);
+    mark_idle(&state);
+    result.map_err(|error| format!("创建实例失败: {error:#}"))
+}
+
+#[tauri::command]
+pub fn update_instance_server(
+    server: String,
+    state: State<'_, AppState>,
+) -> Result<InstanceView, String> {
+    state
+        .update_instance_server(&server)
+        .map_err(|error| format!("保存服务器地址失败: {error:#}"))
 }
 
 #[tauri::command]
@@ -172,7 +238,10 @@ pub async fn check_server_sync(
         return Err("服务器地址为空".to_string());
     }
 
-    let game_root = state.data_root.clone();
+    let game_root = state
+        .active_instance()
+        .map_err(|error| format!("读取当前实例失败: {error:#}"))?
+        .game_root;
     tauri::async_runtime::spawn_blocking(move || {
         launcher_core::check_server_sync(&address, &game_root)
     })
@@ -194,7 +263,10 @@ pub async fn apply_server_sync(
     if !try_mark_busy(&state) {
         return Err("已有任务正在进行，请等待当前操作结束".to_string());
     }
-    let game_root = state.data_root.clone();
+    let game_root = state
+        .active_instance()
+        .map_err(|error| format!("读取当前实例失败: {error:#}"))?
+        .game_root;
     let result = tauri::async_runtime::spawn_blocking(move || {
         launcher_core::apply_server_sync(&address, &game_root, None)
     })
@@ -219,7 +291,11 @@ pub async fn prepare_game(
     log::info!("preparing Minecraft {GAME_VERSION}");
 
     let app_for_task = app.clone();
-    let data_root = state.data_root.clone();
+    let install_root = state.install_root.clone();
+    let instance = state
+        .active_instance()
+        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
+    let instance_root = instance.game_root.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<PreparedGame> {
         emit_stage(
             &app_for_task,
@@ -227,7 +303,7 @@ pub async fn prepare_game(
             "正在检查 Minecraft 1.21.1 客户端",
             "info",
         );
-        let paths = GamePaths::new(data_root.clone());
+        let paths = GamePaths::new(install_root.clone());
         let client = http::client()?;
         emit_stage(
             &app_for_task,
@@ -245,7 +321,8 @@ pub async fn prepare_game(
         Ok(PreparedGame {
             installed: true,
             version: installed.id,
-            data_root: data_root.to_string_lossy().into_owned(),
+            data_root: instance_root.to_string_lossy().into_owned(),
+            install_root: install_root.to_string_lossy().into_owned(),
         })
     })
     .await
@@ -263,8 +340,14 @@ pub async fn launch_game(
 ) -> Result<LaunchStarted, String> {
     let request = normalize_launch_request(request)?;
     let state = state.inner().clone();
-    let java = detect_java(&java_roots(&app, &state.data_root), REQUIRED_JAVA_MAJOR)
-        .map_err(|error| format!("{error:#}"))?;
+    let instance = state
+        .active_instance()
+        .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
+    let java = detect_java(
+        &java_roots(&app, &state.install_root, &instance.game_root),
+        REQUIRED_JAVA_MAJOR,
+    )
+    .map_err(|error| format!("{error:#}"))?;
     log::info!("launch requested with {}", java.path.display());
 
     if !try_mark_busy(&state) {
@@ -273,7 +356,8 @@ pub async fn launch_game(
 
     let app_for_task = app.clone();
     let state_for_task = state.clone();
-    let data_root = state.data_root.clone();
+    let install_root = state.install_root.clone();
+    let instance_root = instance.game_root;
     let java_path = java.path;
     let result = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<u32> {
         emit_stage(
@@ -282,7 +366,7 @@ pub async fn launch_game(
             "正在检查客户端文件与 Java 运行时",
             "info",
         );
-        let paths = GamePaths::new(data_root.clone());
+        let paths = GamePaths::new(install_root);
         let client = http::client()?;
         emit_stage(
             &app_for_task,
@@ -300,7 +384,7 @@ pub async fn launch_game(
             memory_mb: request.memory_mb,
             width: request.width,
             height: request.height,
-            game_dir: data_root,
+            game_dir: instance_root,
             server: request.server,
         };
         let mut child = launch(&installed, &paths, &config)?;
@@ -364,11 +448,18 @@ fn emit_stage(app: &AppHandle, stage: &str, message: impl Into<String>, level: &
     );
 }
 
-fn java_roots(app: &AppHandle, data_root: &std::path::Path) -> Vec<PathBuf> {
+fn java_roots(
+    app: &AppHandle,
+    install_root: &std::path::Path,
+    instance_root: &std::path::Path,
+) -> Vec<PathBuf> {
     let mut roots = vec![
-        data_root.join("runtime"),
-        data_root.join("java"),
-        data_root.join(".runtime"),
+        install_root.join("runtime"),
+        install_root.join("java"),
+        install_root.join(".runtime"),
+        instance_root.join("runtime"),
+        instance_root.join("java"),
+        instance_root.join(".runtime"),
     ];
 
     if let Ok(resources) = app.path().resource_dir() {

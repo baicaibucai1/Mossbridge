@@ -1,7 +1,8 @@
 mod commands;
+mod instances;
 
 use std::sync::{
-    Arc,
+    Arc, RwLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::{env, path::Path, path::PathBuf};
@@ -9,16 +10,60 @@ use tauri::Manager;
 
 #[derive(Clone)]
 pub struct AppState {
-    data_root: PathBuf,
+    pub(crate) install_root: PathBuf,
+    instances: Arc<RwLock<instances::InstanceManager>>,
     busy: Arc<AtomicBool>,
 }
 
 impl AppState {
-    fn new(data_root: PathBuf) -> Self {
+    fn new(install_root: PathBuf, manager: instances::InstanceManager) -> Self {
         Self {
-            data_root,
+            install_root,
+            instances: Arc::new(RwLock::new(manager)),
             busy: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn active_instance(&self) -> anyhow::Result<instances::ActiveInstance> {
+        self.instances
+            .read()
+            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
+            .active()
+    }
+
+    pub(crate) fn list_instances(&self) -> anyhow::Result<instances::InstanceList> {
+        Ok(self
+            .instances
+            .read()
+            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
+            .list())
+    }
+
+    pub(crate) fn switch_instance(&self, id: &str) -> anyhow::Result<instances::InstanceView> {
+        self.instances
+            .write()
+            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
+            .switch(id)
+    }
+
+    pub(crate) fn create_instance(
+        &self,
+        request: &instances::CreateInstanceRequest,
+    ) -> anyhow::Result<instances::InstanceView> {
+        self.instances
+            .write()
+            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
+            .create(&request.name, &request.server)
+    }
+
+    pub(crate) fn update_instance_server(
+        &self,
+        server: &str,
+    ) -> anyhow::Result<instances::InstanceView> {
+        self.instances
+            .write()
+            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
+            .update_server(server)
     }
 }
 
@@ -33,14 +78,28 @@ pub fn run() {
                     .build(),
             )?;
 
-            let data_root = data_root(app.handle())?;
-            std::fs::create_dir_all(&data_root)?;
-            log::info!("launcher started with data root {}", data_root.display());
-            app.manage(AppState::new(data_root));
+            let install_root = data_root(app.handle())?;
+            std::fs::create_dir_all(&install_root)?;
+            let manager = instances::InstanceManager::load(
+                install_root.clone(),
+                instances::DEFAULT_SERVER_ADDRESS,
+            )?;
+            let active = manager.active()?;
+            log::info!(
+                "launcher started: install root {}, active instance {} ({})",
+                install_root.display(),
+                active.name,
+                active.game_root.display()
+            );
+            app.manage(AppState::new(install_root, manager));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_launcher_status,
+            commands::get_instances,
+            commands::switch_instance,
+            commands::create_instance,
+            commands::update_instance_server,
             commands::get_server_status,
             commands::check_server_sync,
             commands::apply_server_sync,
