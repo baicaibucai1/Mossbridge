@@ -15,6 +15,7 @@ import {
   choosePackFile,
   createInstance,
   downloadServerPack,
+  getAccountStatus,
   getLauncherStatus,
   getInstances,
   getServerStatus,
@@ -24,14 +25,19 @@ import {
   isTauriRuntime,
   launchGame,
   listServerPacks,
+  signInMicrosoft,
+  signOutMicrosoft,
   subscribeToLauncherEvents,
   switchInstance,
   updateInstanceServer,
+  type AccountStatus,
+  type DeviceCodePrompt,
   type GameInstance,
   type InstallPackInstanceRequest,
   type InstanceList,
   type LauncherStatus,
   type LoaderKind,
+  type MinecraftProfile,
   type PackCatalog,
   type PackCatalogEntry,
   type PackFormat,
@@ -58,6 +64,7 @@ const DEFAULT_SETTINGS = {
   username: "Player",
   memoryMb: 2048,
   server: DEFAULT_SERVER_ADDRESS,
+  oauthClientId: "",
 };
 
 const LOADER_LABELS: Record<LoaderKind, string> = {
@@ -140,6 +147,10 @@ function loadSettings(): Settings {
         typeof saved.server === "string" && saved.server.trim()
           ? saved.server
           : DEFAULT_SETTINGS.server,
+      oauthClientId:
+        typeof saved.oauthClientId === "string"
+          ? saved.oauthClientId.slice(0, 128)
+          : DEFAULT_SETTINGS.oauthClientId,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -220,6 +231,15 @@ export default function App() {
   const tauriRuntime = isTauriRuntime();
   const nextActivityId = useRef(1);
   const [status, setStatus] = useState<LauncherStatus | null>(null);
+  const [accountStatus, setAccountStatus] = useState<AccountStatus>({
+    configured: false,
+    profile: null,
+  });
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
+  const [devicePrompt, setDevicePrompt] = useState<DeviceCodePrompt | null>(
+    null,
+  );
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
   const [busy, setBusy] = useState<BusyState>(null);
@@ -259,6 +279,9 @@ export default function App() {
   const syncRequestId = useRef(0);
   const instanceOperationActive = useRef(false);
   const javaInstallActive = useRef(false);
+  const accountProfile = accountStatus.profile;
+  const microsoftConfigured =
+    accountStatus.configured || Boolean(settings.oauthClientId.trim());
   const activeServerAddress =
     settings.server.trim() || DEFAULT_SERVER_ADDRESS;
   const [debouncedServerAddress, setDebouncedServerAddress] =
@@ -323,6 +346,26 @@ export default function App() {
       cancelled = true;
     };
   }, [pushActivity, tauriRuntime]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    getAccountStatus()
+      .then((next) => {
+        if (!cancelled) {
+          setAccountStatus(next);
+        }
+      })
+      .catch((reason) => {
+        if (!cancelled) {
+          setAccountError(errorMessage(reason));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -624,6 +667,21 @@ export default function App() {
           payload.phase === "complete" ? "success" : "info",
         );
       },
+      onAuthDeviceCode: (payload) => {
+        setDevicePrompt(payload);
+        setAccountError(null);
+        pushActivity("checking", "请在浏览器中完成微软账号登录");
+      },
+      onAccountChanged: (profile) => {
+        setAccountStatus({ configured: true, profile });
+        setDevicePrompt(null);
+        setAccountError(null);
+        pushActivity(
+          "preparing",
+          `已登录微软账号 ${profile.name}`,
+          "success",
+        );
+      },
     })
       .then((cleanup) => {
         if (disposed) {
@@ -801,7 +859,7 @@ export default function App() {
       return;
     }
 
-    const username = settings.username.trim();
+    const username = (accountProfile?.name ?? settings.username).trim();
     if (!username) {
       setError("请输入游戏用户名");
       return;
@@ -811,7 +869,10 @@ export default function App() {
     setPhase("checking");
     setError(null);
     setReady(false);
-    pushActivity("checking", `正在为 ${username} 准备游戏环境`);
+    pushActivity(
+      "checking",
+      `正在为 ${accountProfile?.name ?? username} 准备游戏环境`,
+    );
 
     try {
       const result = await launchGame({
@@ -820,6 +881,7 @@ export default function App() {
         server: activeServerAddress || null,
         width: 1280,
         height: 720,
+        clientId: settings.oauthClientId.trim() || null,
       });
       setPid(result.pid);
       setPhase("launching");
@@ -922,6 +984,51 @@ export default function App() {
     }
   };
 
+  const handleMicrosoftSignIn = async () => {
+    if (!tauriRuntime || accountBusy || busy !== null || instanceBusy) {
+      return;
+    }
+
+    setAccountBusy(true);
+    setAccountError(null);
+    setDevicePrompt(null);
+    pushActivity("checking", "正在申请微软设备码");
+    try {
+      const profile = await signInMicrosoft(
+        settings.oauthClientId.trim() || null,
+      );
+      setAccountStatus({ configured: true, profile });
+    } catch (reason) {
+      const message = errorMessage(reason);
+      setAccountError(message);
+      setDevicePrompt(null);
+      pushActivity("error", message, "error");
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleMicrosoftSignOut = async () => {
+    if (!tauriRuntime || accountBusy || busy !== null) {
+      return;
+    }
+
+    setAccountBusy(true);
+    setAccountError(null);
+    try {
+      await signOutMicrosoft();
+      setAccountStatus((current) => ({ ...current, profile: null }));
+      setDevicePrompt(null);
+      pushActivity("preparing", "已退出微软账号，将使用离线用户名", "warning");
+    } catch (reason) {
+      const message = errorMessage(reason);
+      setAccountError(message);
+      pushActivity("error", message, "error");
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
   const javaAvailable = Boolean(status?.javaPath);
   const isRunning = phase === "running";
   const instanceActionsLocked =
@@ -939,7 +1046,7 @@ export default function App() {
     instanceBusy ||
     phase !== "idle" ||
     syncBlocked ||
-    !settings.username.trim();
+    (!accountProfile && !settings.username.trim());
   const handleTitlebarMouseDown = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
       if (!tauriRuntime || event.button !== 0) {
@@ -1340,29 +1447,89 @@ export default function App() {
           <section className="panel account-panel">
             <div className="account-head">
               <div className="account-avatar" aria-hidden="true">
-                {settings.username.trim().slice(0, 1).toUpperCase() || "M"}
+                {(accountProfile?.name ?? settings.username)
+                  .trim()
+                  .slice(0, 1)
+                  .toUpperCase() || "M"}
               </div>
               <div className="account-copy">
-                <span className="account-kicker">离线账户</span>
-                <input
-                  className="account-name-input"
-                  type="text"
-                  aria-label="游戏用户名"
-                  value={settings.username}
-                  maxLength={16}
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(event) =>
-                    setSettings((current) => ({
-                      ...current,
-                      username: event.target.value,
-                    }))
-                  }
-                />
-                <span className="account-note">本地用户名 · 无需登录</span>
+                <span className="account-kicker">
+                  {accountProfile ? "微软账户" : "离线账户"}
+                </span>
+                {accountProfile ? (
+                  <strong className="account-name">
+                    {accountProfile.name}
+                  </strong>
+                ) : (
+                  <input
+                    className="account-name-input"
+                    type="text"
+                    aria-label="游戏用户名"
+                    value={settings.username}
+                    maxLength={16}
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={(event) =>
+                      setSettings((current) => ({
+                        ...current,
+                        username: event.target.value,
+                      }))
+                    }
+                  />
+                )}
+                <span className="account-note">
+                  {accountProfile
+                    ? "正版账户 · 登录令牌已安全保存"
+                    : "本地用户名 · 无需登录"}
+                </span>
               </div>
-              <span className="account-badge">LOCAL</span>
+              <span className="account-badge">
+                {accountProfile ? "MICROSOFT" : "LOCAL"}
+              </span>
             </div>
+
+            {accountProfile ? (
+              <div className="account-auth account-auth-connected">
+                <span className="account-auth-status">
+                  启动时自动刷新微软令牌
+                </span>
+                <button
+                  className="account-auth-link"
+                  type="button"
+                  disabled={!tauriRuntime || accountBusy || busy !== null}
+                  onClick={() => void handleMicrosoftSignOut()}
+                >
+                  {accountBusy ? "正在退出…" : "退出账号"}
+                </button>
+              </div>
+            ) : (
+              <div className="account-auth">
+                <button
+                  className="account-auth-button"
+                  type="button"
+                  disabled={
+                    !tauriRuntime ||
+                    !microsoftConfigured ||
+                    accountBusy ||
+                    busy !== null
+                  }
+                  onClick={() => void handleMicrosoftSignIn()}
+                >
+                  {accountBusy ? "等待浏览器授权…" : "使用微软账户登录"}
+                </button>
+                <span>
+                  {microsoftConfigured
+                    ? "正版登录后可进入 online-mode 服务器"
+                    : "请在设置中填写 Azure 应用 ID"}
+                </span>
+              </div>
+            )}
+
+            {accountError && (
+              <p className="account-error" role="alert">
+                {accountError}
+              </p>
+            )}
 
             <div className="account-memory">
               <div className="account-memory-head">
@@ -1445,6 +1612,7 @@ export default function App() {
       {settingsDialogOpen && (
         <SettingsDialog
           settings={settings}
+          accountProfile={accountProfile}
           activeInstance={activeInstance}
           status={status}
           javaInstallBusy={busy === "installingJava"}
@@ -1456,6 +1624,13 @@ export default function App() {
             setSettings((current) => ({ ...current, ...patch }))
           }
           onClose={closeSettingsDialog}
+        />
+      )}
+
+      {devicePrompt && (
+        <DeviceCodeDialog
+          prompt={devicePrompt}
+          onClose={() => setDevicePrompt(null)}
         />
       )}
 
@@ -1622,6 +1797,7 @@ function WindowControls({ enabled }: { enabled: boolean }) {
 
 function SettingsDialog({
   settings,
+  accountProfile,
   activeInstance,
   status,
   javaInstallBusy,
@@ -1633,6 +1809,7 @@ function SettingsDialog({
   onClose,
 }: {
   settings: Settings;
+  accountProfile: MinecraftProfile | null;
   activeInstance: GameInstance | null;
   status: LauncherStatus | null;
   javaInstallBusy: boolean;
@@ -1703,7 +1880,11 @@ function SettingsDialog({
           <section className="settings-section">
             <div className="settings-section-heading">
               <h3>游戏账户</h3>
-              <span>离线模式</span>
+              <span>
+                {accountProfile
+                  ? `微软 · ${accountProfile.name}`
+                  : "离线模式"}
+              </span>
             </div>
             <label className="settings-field">
               <span>游戏用户名</span>
@@ -1717,7 +1898,28 @@ function SettingsDialog({
                   onChange({ username: event.target.value })
                 }
               />
-              <small>用于多人服务器识别的本地昵称，修改后下次启动生效。</small>
+              <small>
+                {accountProfile
+                  ? "已登录微软账户，启动时优先使用正版身份；本地昵称仅作为退出账号后的备用。"
+                  : "用于多人服务器识别的本地昵称，修改后下次启动生效。"}
+              </small>
+            </label>
+            <label className="settings-field">
+              <span>Azure 应用 ID</span>
+              <input
+                type="text"
+                value={settings.oauthClientId}
+                maxLength={128}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="构建已配置时可留空"
+                onChange={(event) =>
+                  onChange({ oauthClientId: event.target.value.trim() })
+                }
+              />
+              <small>
+                用于微软设备码登录的公开应用 ID，不是密钥。留空时使用构建内置值。
+              </small>
             </label>
           </section>
 
@@ -1846,6 +2048,92 @@ function SettingsDialog({
             完成
           </button>
         </footer>
+      </section>
+    </div>
+  );
+}
+
+function DeviceCodeDialog({
+  prompt,
+  onClose,
+}: {
+  prompt: DeviceCodePrompt;
+  onClose: () => void;
+}) {
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const url = prompt.verificationUriComplete ?? prompt.verificationUri;
+
+  useEffect(() => {
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeButtonRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [onClose]);
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <section
+        className="pack-dialog device-code-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="device-code-title"
+      >
+        <header className="pack-dialog-header">
+          <div>
+            <span className="instance-dialog-kicker">MICROSOFT SIGN-IN</span>
+            <h2 id="device-code-title">在浏览器中完成登录</h2>
+            <p>授权完成后，账户卡片会自动更新；此窗口不会显示任何令牌。</p>
+          </div>
+          <button
+            ref={closeButtonRef}
+            className="pack-dialog-close"
+            type="button"
+            aria-label="关闭登录提示"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </header>
+
+        <div className="device-code-steps">
+          <div className="device-code-step">
+            <span>1</span>
+            <p>
+              打开微软登录页
+              <a href={url} target="_blank" rel="noreferrer">
+                {url}
+              </a>
+            </p>
+          </div>
+          <div className="device-code-step">
+            <span>2</span>
+            <p>输入下方一次性代码</p>
+          </div>
+          <strong className="device-code-value" aria-live="polite">
+            {prompt.userCode}
+          </strong>
+          <p className="device-code-note">
+            代码约 {Math.ceil(prompt.expiresIn / 60)} 分钟内有效。关闭此窗口不会取消后台登录。
+          </p>
+        </div>
       </section>
     </div>
   );

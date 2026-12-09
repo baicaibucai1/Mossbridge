@@ -4,12 +4,12 @@
 
 ## 当前状态
 
-- 阶段：S1 原版启动、S2 Java 检测与自动安装、S3 包体识别、S5 NeoForge 运行时已完成；S4 微软登录待接入，Tauri 2 安装版 UI 已可运行
+- 阶段：S1 原版启动、S2 Java 检测与自动安装、S3 包体识别、S5 NeoForge 运行时已完成；S4 微软登录已实现，等待 Azure client ID 做真实联调，Tauri 2 安装版 UI 已可运行
 - 平台：Windows 10/11 x64（V1）
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、Java 21 检测与 Temurin JRE 自动安装、NeoForge 运行时自动安装、客户端检查/安装、Modrinth `.mrpack` / CurseForge / MultiMC / 完整实例 ZIP 识别、Modrinth 客户端文件安装、服务端整合包目录与 Bearer 鉴权、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
+- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、微软设备码登录与安全凭据存储、Java 21 检测与 Temurin JRE 自动安装、NeoForge 运行时自动安装、客户端检查/安装、Modrinth `.mrpack` / CurseForge / MultiMC / 完整实例 ZIP 识别、Modrinth 客户端文件安装、服务端整合包目录与 Bearer 鉴权、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
 - 安装包：`target/release/bundle/nsis/Mossbridge_0.1.0_x64-setup.exe`
 - 最后更新：2026-12-09
 
@@ -21,6 +21,7 @@
 
 - [Mossbridge 架构与 V1 范围](docs/architecture.md)
 - [客户端同步协议](docs/server-sync.md)
+- [微软登录](docs/microsoft-auth.md)
 - [Spike 计划](docs/spike-plan.md)
 - [白底图标](docs/icon-concepts/mossbridge-icon-white.svg)
 - [黑底图标](docs/icon-concepts/mossbridge-icon-black.svg)
@@ -72,6 +73,8 @@ CLI 仍可用于独立验证 Core：
 ```powershell
 cargo build --workspace --offline
 target\debug\launcher-cli.exe doctor
+target\debug\launcher-cli.exe auth status
+target\debug\launcher-cli.exe auth login
 target\debug\launcher-cli.exe java install --root .minecraft-test
 target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048 --server mcp16.rhymc.com:1083
 target\debug\launcher-cli.exe pack inspect <file.mrpack|zip>
@@ -103,7 +106,9 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 
 发布服务默认使用 Minecraft 游戏端口的下一个端口，例如游戏端口 `35383` 对应清单端口 `35384`。公网长期部署仍应在前面增加 HTTPS 反向代理。
 
-首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。当前使用离线用户名，不代表微软登录已经完成。
+首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。未登录微软账户时使用离线用户名；登录后启动器会在每次启动前刷新微软令牌并使用正版档案。
+
+微软登录需要自有 Azure 应用 client ID。可在“设置 → 游戏账户 → Azure 应用 ID”填写，也可设置 `MOSSBRIDGE_MS_CLIENT_ID` 或在构建时提供同名环境变量。登录只把 refresh token 与公开档案写入 Windows Credential Manager，access token 仅存在内存中。Minecraft Services 对新 Azure 应用有独立准入要求，具体配置与验证方法见 [微软登录](docs/microsoft-auth.md)。
 
 启动 1.21.1 时使用 Minecraft 的 `--quickPlayMultiplayer` 参数直接连接服务器，不进入单人游戏主界面。
 
@@ -128,4 +133,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-按 `docs/spike-plan.md` 继续完成 S4 微软登录、CurseForge / 完整 ZIP 导入和整合包导出。NeoForge 运行时已经接入，但 Forge、Fabric 与 Quilt 尚未实现。
+按 `docs/spike-plan.md` 使用 Azure client ID 联调 S4 微软登录，再做 CurseForge / 完整 ZIP 导入和整合包导出。NeoForge 运行时已经接入，但 Forge、Fabric 与 Quilt 尚未实现。

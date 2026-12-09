@@ -1,8 +1,10 @@
 use crate::instances::{CreateInstanceRequest, InstanceList, InstanceView};
 use crate::{AppState, mark_idle, try_mark_busy};
 use launcher_core::{
-    GamePaths, InstalledVersion, LaunchConfig, LoaderKind, LoaderRef, PackContent, PackFormat,
-    detect_java, http, inspect_pack, install_neoforge, install_version, launch, ping_server,
+    GamePaths, InstalledVersion, LaunchConfig, LoaderKind, LoaderRef, MinecraftProfile,
+    PackContent, PackFormat, authenticate_with_device_code, detect_java, http, inspect_pack,
+    install_neoforge, install_version, launch, microsoft_client_id, ping_server,
+    refresh_saved_account, saved_profile, sign_out,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -10,6 +12,7 @@ use tauri::{AppHandle, Emitter, State};
 
 const GAME_VERSION: &str = "1.21.1";
 const REQUIRED_JAVA_MAJOR: u32 = 21;
+const COMPILED_MICROSOFT_CLIENT_ID: Option<&str> = option_env!("MOSSBRIDGE_MS_CLIENT_ID");
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,11 +56,20 @@ pub struct LaunchRequest {
     server: Option<String>,
     width: u32,
     height: u32,
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct LaunchStarted {
     pid: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountStatus {
+    configured: bool,
+    profile: Option<MinecraftProfile>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -421,6 +433,72 @@ pub async fn apply_server_sync(
 }
 
 #[tauri::command]
+pub fn get_account_status() -> Result<AccountStatus, String> {
+    let profile = saved_profile().map_err(|error| format!("读取微软账号失败: {error:#}"))?;
+    Ok(AccountStatus {
+        configured: resolve_microsoft_client_id(None).is_ok(),
+        profile,
+    })
+}
+
+#[tauri::command]
+pub async fn sign_in_microsoft(
+    app: AppHandle,
+    client_id: Option<String>,
+) -> Result<MinecraftProfile, String> {
+    let client_id = resolve_microsoft_client_id(client_id.as_deref())?;
+    let app_for_task = app.clone();
+    let joined =
+        tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<MinecraftProfile> {
+            let client = http::client()?;
+            let account = authenticate_with_device_code(&client, &client_id, |prompt| {
+                let _ = app_for_task.emit("launcher://auth-device-code", prompt.clone());
+            })?;
+            account.save()?;
+            let profile = account.profile();
+            let _ = app.emit("launcher://account-changed", profile.clone());
+            Ok(profile)
+        })
+        .await
+        .map_err(|error| format!("微软登录任务失败: {error}"))?;
+    joined.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn refresh_microsoft_account() -> Result<MinecraftProfile, String> {
+    let client_id = resolve_microsoft_client_id(None)?;
+    let joined =
+        tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<MinecraftProfile> {
+            let client = http::client()?;
+            let account = refresh_saved_account(&client, &client_id)?;
+            Ok(account.profile())
+        })
+        .await
+        .map_err(|error| format!("刷新微软账号任务失败: {error}"))?;
+    joined.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub fn sign_out_microsoft() -> Result<(), String> {
+    sign_out().map_err(|error| format!("退出微软账号失败: {error:#}"))
+}
+
+fn resolve_microsoft_client_id(explicit: Option<&str>) -> Result<String, String> {
+    let runtime = std::env::var(launcher_core::MICROSOFT_CLIENT_ID_ENV).ok();
+    let candidate = explicit
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            runtime
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .or(COMPILED_MICROSOFT_CLIENT_ID);
+    microsoft_client_id(candidate).map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
 pub async fn prepare_game(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -509,6 +587,19 @@ pub async fn launch_game(
         );
         let paths = GamePaths::new(install_root);
         let client = http::client()?;
+        let auth = if saved_profile()?.is_some() {
+            emit_stage(&app_for_task, "checking", "正在刷新微软账号令牌", "info");
+            let client_id = resolve_microsoft_client_id(request.client_id.as_deref())
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let account = refresh_saved_account(&client, &client_id)?;
+            Some(account.session().clone())
+        } else {
+            None
+        };
+        let username = auth
+            .as_ref()
+            .map(|session| session.username().to_string())
+            .unwrap_or(request.username);
         let installed = prepare_instance_runtime(
             &client,
             &paths,
@@ -522,13 +613,14 @@ pub async fn launch_game(
 
         let config = LaunchConfig {
             java: java_path,
-            username: request.username,
+            username,
             uuid: None,
             memory_mb: request.memory_mb,
             width: request.width,
             height: request.height,
             game_dir: instance_root,
             server: request.server,
+            auth,
         };
         let mut child = launch(&installed, &paths, &config)?;
         let pid = child.id();
@@ -705,6 +797,10 @@ fn normalize_launch_request(mut request: LaunchRequest) -> Result<LaunchRequest,
         .server
         .map(|server| server.trim().to_string())
         .filter(|server| !server.is_empty());
+    request.client_id = request
+        .client_id
+        .map(|client_id| client_id.trim().to_string())
+        .filter(|client_id| !client_id.is_empty());
 
     Ok(request)
 }
@@ -720,6 +816,7 @@ mod tests {
             server: Some("  ".to_string()),
             width: 1280,
             height: 720,
+            client_id: None,
         }
     }
 
@@ -735,11 +832,13 @@ mod tests {
         value.memory_mb = 32;
         value.width = 100;
         value.height = 100;
+        value.client_id = Some("  azure-app-id  ".to_string());
 
         let normalized = normalize_launch_request(value).unwrap();
         assert_eq!(normalized.memory_mb, 512);
         assert_eq!(normalized.width, 854);
         assert_eq!(normalized.height, 480);
         assert!(normalized.server.is_none());
+        assert_eq!(normalized.client_id.as_deref(), Some("azure-app-id"));
     }
 }

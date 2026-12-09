@@ -41,17 +41,22 @@
   - 真实启动验证成功：NeoForge `21.1.268` 加载、Minecraft `1.21.1` 进入资源初始化、进程正常退出；classpath 107 项
   - 启动参数已确认包含 `--quickPlayMultiplayer`，连接地址来自当前实例
   - 已知边界：失败时不自动回滚 installer 已写入的文件；当前只实现 NeoForge，Forge/Fabric/Quilt 会明确拒绝；代理认证参数尚未传递给 Java installer
+- S4 微软登录：实现完成，等待 Azure 应用 client ID 联调（2026-12-09）
+  - 设备码 OAuth、Xbox Live、XSTS（RETAIL）、Minecraft Services 登录、entitlements 与 profile 链路已实现
+  - refresh token 与公开档案保存到 Windows Credential Manager；access token 不落盘，调试输出脱敏
+  - UI 已接入设备码提示、账户卡片、退出登录；启动时自动刷新，并在 `LaunchConfig` 中注入 `msa` 身份参数
+  - 真实联调需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft API；配置与验证见 [microsoft-auth.md](microsoft-auth.md)
 - S6 Tauri 薄壳：进行中（2026-12-08）
   - 首页、设置、运行记录、准备与启动按钮已接入
   - `launcher://stage`、`launcher://exited` 与 `launcher://java-install` 事件已接通
   - 已生成 Windows NSIS 安装包
   - 尚未使用 `tauri-specta` 生成类型，当前手写 TypeScript 契约
 - 已知边界：
-  - 当前仅验证离线用户名启动，尚未接入微软登录
+  - 微软登录代码已完成，但尚缺 Azure client ID 的真实账号验证
   - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
   - 当前桌面端已支持独立实例目录；版本、运行库和资源文件仍共用
   - 安装版不会打包完整 JRE，首次使用按需下载到共享 Java 目录
-- 下一步：完成 S4 微软登录，再补 CurseForge / 完整 ZIP 导入、整合包导出与安装事务回滚
+- 下一步：联调 S4 微软登录，再补 CurseForge / 完整 ZIP 导入、整合包导出与安装事务回滚
 
 ## 1. 为什么先做 Spike
 
@@ -154,6 +159,8 @@ launcher-cli auth login
 - 日志不出现 token。
 
 退出条件：CLI 登录后能拿到有效 profile，重启后能刷新。
+
+实现状态（2026-12-09）：代码链路已完成，CLI 提供 `auth login/status/refresh/logout`，安装版 UI 可发起设备码登录。真实退出条件尚未验证，因为仓库不内置 Azure client ID，也不借用第三方启动器的应用身份。
 
 ### S5. Forge/NeoForge
 

@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, bail};
 use launcher_core::{
-    GamePaths, LaunchConfig, apply_server_sync, check_server_sync_with_manifest, detect_java, http,
-    inspect_java, inspect_pack, install_neoforge, install_temurin_jre, install_version, launch,
-    ping_server, prepare_launch, prepare_local_version,
+    GamePaths, LaunchConfig, apply_server_sync, authenticate_with_device_code,
+    check_server_sync_with_manifest, detect_java, http, inspect_java, inspect_pack,
+    install_neoforge, install_temurin_jre, install_version, launch, microsoft_client_id,
+    ping_server, prepare_launch, prepare_local_version, refresh_saved_account, saved_profile,
+    sign_out,
 };
 use std::collections::HashMap;
 use std::env;
@@ -29,6 +31,7 @@ fn run() -> Result<()> {
     };
 
     match command.as_str() {
+        "auth" => auth_command(&args),
         "doctor" => doctor(&args),
         "install" => install(&args),
         "java" => java_command(&args),
@@ -43,6 +46,63 @@ fn run() -> Result<()> {
         }
         other => bail!("unknown command: {other} (use --help)"),
     }
+}
+
+fn auth_command(args: &[String]) -> Result<()> {
+    let Some(subcommand) = args.first() else {
+        bail!("missing auth subcommand (use `auth login`)");
+    };
+    match subcommand.as_str() {
+        "login" => auth_login(&args[1..]),
+        "status" => auth_status(),
+        "refresh" => auth_refresh(&args[1..]),
+        "logout" => auth_logout(),
+        other => bail!("unknown auth subcommand: {other}"),
+    }
+}
+
+fn auth_login(args: &[String]) -> Result<()> {
+    let flags = parse_flags(args)?;
+    let client_id = microsoft_client_id(flags.get("client-id").map(String::as_str))?;
+    let client = http::client()?;
+    let account = authenticate_with_device_code(&client, &client_id, |prompt| {
+        eprintln!("{}", prompt.message);
+        if let Some(uri) = &prompt.verification_uri_complete {
+            eprintln!("可直接打开：{uri}");
+        } else {
+            eprintln!("请打开：{}", prompt.verification_uri);
+            eprintln!("并输入代码：{}", prompt.user_code);
+        }
+        eprintln!("设备码将在 {} 秒后过期", prompt.expires_in);
+    })?;
+    account.save()?;
+    let profile = account.profile();
+    println!("Signed in as {} ({})", profile.name, profile.id);
+    Ok(())
+}
+
+fn auth_status() -> Result<()> {
+    match saved_profile()? {
+        Some(profile) => println!("Signed in as {} ({})", profile.name, profile.id),
+        None => println!("No saved account"),
+    }
+    Ok(())
+}
+
+fn auth_refresh(args: &[String]) -> Result<()> {
+    let flags = parse_flags(args)?;
+    let client_id = microsoft_client_id(flags.get("client-id").map(String::as_str))?;
+    let client = http::client()?;
+    let account = refresh_saved_account(&client, &client_id)?;
+    let profile = account.profile();
+    println!("Refreshed {} ({})", profile.name, profile.id);
+    Ok(())
+}
+
+fn auth_logout() -> Result<()> {
+    sign_out()?;
+    println!("Signed out");
+    Ok(())
 }
 
 fn loader_command(args: &[String]) -> Result<()> {
@@ -266,7 +326,7 @@ fn launch_command(args: &[String]) -> Result<()> {
     let version = flag(&flags, "version", DEFAULT_VERSION);
     let root = PathBuf::from(flag(&flags, "root", DEFAULT_ROOT));
     let paths = GamePaths::new(root.clone());
-    let username = flag(&flags, "username", "Player");
+    let mut username = flag(&flags, "username", "Player");
     let java = find_java(flags.get("java").map(String::as_str), &root)?;
     let memory_mb = flag(&flags, "memory", "2048")
         .parse::<u32>()
@@ -284,6 +344,15 @@ fn launch_command(args: &[String]) -> Result<()> {
     let server = flags.get("server").cloned();
 
     let client = http::client()?;
+    let online = flags.contains_key("online");
+    let auth = if online {
+        let client_id = microsoft_client_id(flags.get("client-id").map(String::as_str))?;
+        let account = refresh_saved_account(&client, &client_id)?;
+        username = account.session().username().to_string();
+        Some(account.session().clone())
+    } else {
+        None
+    };
     let installed = if paths.version_json(&version).is_file() {
         prepare_local_version(&client, &paths, &version)?
     } else {
@@ -299,6 +368,7 @@ fn launch_command(args: &[String]) -> Result<()> {
         height,
         game_dir,
         server,
+        auth,
     };
 
     if flags.contains_key("dry-run") {
@@ -405,6 +475,10 @@ fn print_help() {
         r#"mossbridge-cli
 
 Commands:
+  auth login [--client-id <azure-app-id>]
+  auth status
+  auth refresh [--client-id <azure-app-id>]
+  auth logout
   doctor   [--java <path>] [--root <dir>]
   install  [--version 1.21.1] [--root <dir>]
   loader install --loader neoforge --loader-version <version>
@@ -412,7 +486,8 @@ Commands:
   java install [--root <dir>]
   launch   [--version 1.21.1] [--root <dir>] [--java <path>]
            [--username <name>] [--memory <mb>] [--width <px>] [--height <px>]
-           [--server <host:port>] [--game-dir <dir>] [--dry-run]
+           [--server <host:port>] [--game-dir <dir>] [--online]
+           [--client-id <azure-app-id>] [--dry-run]
   pack inspect <file.mrpack|zip>
   server status <host:port>
   server sync <host:port> [--root <dir>] [--manifest <url>]
@@ -424,6 +499,7 @@ Defaults:
   root:    .minecraft-test
   java:    MOSSBRIDGE_JAVA, JAVA_HOME, managed runtime, Windows registry,
            common install directories, PATH
+  auth:    --client-id or MOSSBRIDGE_MS_CLIENT_ID
 "#
     );
 }

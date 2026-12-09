@@ -1,4 +1,5 @@
 use crate::arguments::{OsContext, collect_arguments};
+use crate::auth::AuthSession;
 use crate::paths::GamePaths;
 use crate::version::InstalledVersion;
 use anyhow::{Context, Result};
@@ -19,6 +20,7 @@ pub struct LaunchConfig {
     pub height: u32,
     pub game_dir: PathBuf,
     pub server: Option<String>,
+    pub auth: Option<AuthSession>,
 }
 
 #[derive(Clone, Debug)]
@@ -59,9 +61,10 @@ pub fn prepare_launch(
         .with_context(|| format!("create natives directory {}", version.natives_dir.display()))?;
 
     let uuid = config
-        .uuid
-        .clone()
-        .filter(|value| !value.is_empty())
+        .auth
+        .as_ref()
+        .map(|auth| auth.uuid.clone())
+        .or_else(|| config.uuid.clone().filter(|value| !value.is_empty()))
         .unwrap_or_else(|| offline_uuid(&config.username));
     let classpath = version
         .classpath
@@ -223,12 +226,33 @@ fn launch_substitutions(
     substitutions.insert("assets_root".into(), display(&version.assets_dir));
     substitutions.insert("game_assets".into(), display(&version.assets_dir));
     substitutions.insert("assets_index_name".into(), version.asset_index_id.clone());
-    substitutions.insert("auth_player_name".into(), config.username.clone());
+    let (username, access_token, client_id, xuid, user_type) = config
+        .auth
+        .as_ref()
+        .map(|auth| {
+            (
+                auth.username.clone(),
+                auth.access_token.clone(),
+                auth.client_id.clone(),
+                auth.xuid.clone(),
+                "msa",
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                config.username.clone(),
+                "0".to_string(),
+                "0".to_string(),
+                "0".to_string(),
+                "legacy",
+            )
+        });
+    substitutions.insert("auth_player_name".into(), username);
     substitutions.insert("auth_uuid".into(), uuid.to_string());
-    substitutions.insert("auth_access_token".into(), "0".into());
-    substitutions.insert("clientid".into(), "0".into());
-    substitutions.insert("auth_xuid".into(), "0".into());
-    substitutions.insert("user_type".into(), "legacy".into());
+    substitutions.insert("auth_access_token".into(), access_token);
+    substitutions.insert("clientid".into(), client_id);
+    substitutions.insert("auth_xuid".into(), xuid);
+    substitutions.insert("user_type".into(), user_type.into());
     substitutions.insert("resolution_width".into(), config.width.max(854).to_string());
     substitutions.insert(
         "resolution_height".into(),
@@ -290,11 +314,16 @@ fn absolute_game_dir(path: &std::path::Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{absolute_game_dir, build_feature_flags, offline_uuid};
+    use super::{
+        LaunchConfig, absolute_game_dir, build_feature_flags, launch_substitutions, offline_uuid,
+    };
     use crate::arguments::{OsContext, collect_arguments};
+    use crate::auth::AuthSession;
+    use crate::paths::GamePaths;
+    use crate::version::InstalledVersion;
     use serde_json::json;
     use std::collections::HashMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn offline_uuid_is_stable_and_well_formed() {
@@ -347,6 +376,56 @@ mod tests {
             arguments.windows(2).any(
                 |pair| pair[0] == "--quickPlayMultiplayer" && pair[1] == "mcp16.rhymc.com:1083"
             )
+        );
+    }
+
+    #[test]
+    fn online_auth_overrides_offline_identity_arguments() {
+        let version = InstalledVersion {
+            id: "1.21.1".to_string(),
+            version_json: json!({ "type": "release" }),
+            client_jar: PathBuf::new(),
+            classpath: Vec::new(),
+            natives_dir: PathBuf::new(),
+            assets_dir: PathBuf::new(),
+            asset_index_id: "17".to_string(),
+            logging_config: None,
+            required_java_major: 21,
+        };
+        let paths = GamePaths::new(PathBuf::from("test-root"));
+        let config = LaunchConfig {
+            java: PathBuf::new(),
+            username: "Offline".to_string(),
+            uuid: None,
+            memory_mb: 2048,
+            width: 1280,
+            height: 720,
+            game_dir: PathBuf::new(),
+            server: None,
+            auth: Some(AuthSession {
+                access_token: "fixture-access".to_string(),
+                username: "OnlinePlayer".to_string(),
+                uuid: "00000000000000000000000000000000".to_string(),
+                xuid: "123456789".to_string(),
+                client_id: "00000000-0000-0000-0000-000000000000".to_string(),
+                expires_at_unix: 1,
+            }),
+        };
+        let substitutions = launch_substitutions(
+            &version,
+            &paths,
+            &config,
+            "00000000000000000000000000000000",
+            "classpath",
+            Path::new("quickPlay.log"),
+        );
+        assert_eq!(substitutions["auth_player_name"], "OnlinePlayer");
+        assert_eq!(substitutions["auth_access_token"], "fixture-access");
+        assert_eq!(substitutions["auth_xuid"], "123456789");
+        assert_eq!(substitutions["user_type"], "msa");
+        assert_eq!(
+            substitutions["clientid"],
+            "00000000-0000-0000-0000-000000000000"
         );
     }
 }

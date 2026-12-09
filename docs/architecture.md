@@ -751,6 +751,7 @@ V1 完成时，以下场景必须走通：
 | 2026-12-09 | 受管 Java 运行时移出游戏目录 | 自动安装 Temurin JRE 21，校验 SHA-256；避免整合包 overrides 写入可执行 Java |
 | 2026-12-09 | NeoForge 使用官方 installer headless 安装 | 安装器校验 SHA-256；启动器负责版本继承合并与启动计划，不复制 Forge 安装器逻辑 |
 | 2026-12-09 | 系统代理自动探测 | Windows 读取 Internet Settings；Rust HTTP 与 Java installer 共用主机/端口，展示时忽略用户信息 |
+| 2026-12-09 | 微软登录使用标准设备码与 Windows Credential Manager | 不内置第三方 client ID；refresh token 安全存储，access token 不落盘，启动参数注入 `msa` 身份 |
 
 ## 19. 后续扩展（非 V1）
 

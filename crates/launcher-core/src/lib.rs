@@ -1,4 +1,5 @@
 pub mod arguments;
+pub mod auth;
 pub mod http;
 pub mod java;
 pub mod java_install;
@@ -28,3 +29,8 @@ pub use version::{InstalledVersion, install_version, prepare_local_version};
 
 pub const LAUNCHER_NAME: &str = "mossbridge";
 pub const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use auth::{
+    AuthSession, AuthenticatedAccount, DeviceCodePrompt, MICROSOFT_CLIENT_ID_ENV, MinecraftProfile,
+    authenticate_with_device_code, microsoft_client_id, refresh_saved_account, saved_profile,
+    sign_out,
+};

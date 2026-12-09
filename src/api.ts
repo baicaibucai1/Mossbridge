@@ -65,10 +65,30 @@ export interface LaunchRequest {
   server: string | null;
   width: number;
   height: number;
+  clientId?: string | null;
 }
 
 export interface LaunchStarted {
   pid: number;
+}
+
+export interface MinecraftProfile {
+  id: string;
+  name: string;
+}
+
+export interface AccountStatus {
+  configured: boolean;
+  profile: MinecraftProfile | null;
+}
+
+export interface DeviceCodePrompt {
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete: string | null;
+  expiresIn: number;
+  interval: number;
+  message: string;
 }
 
 export interface ServerStatus {
@@ -213,6 +233,8 @@ interface LauncherEventHandlers {
   onStage: (payload: StagePayload) => void;
   onExited: (payload: ExitedPayload) => void;
   onJavaInstall: (payload: JavaInstallPayload) => void;
+  onAuthDeviceCode: (payload: DeviceCodePrompt) => void;
+  onAccountChanged: (payload: MinecraftProfile) => void;
 }
 
 const demoStatus: LauncherStatus = {
@@ -264,6 +286,42 @@ export async function installJava(): Promise<JavaInstallResult> {
   }
 
   return invoke<JavaInstallResult>("install_java");
+}
+
+export async function getAccountStatus(): Promise<AccountStatus> {
+  if (!isTauriRuntime()) {
+    return { configured: false, profile: null };
+  }
+
+  return invoke<AccountStatus>("get_account_status");
+}
+
+export async function signInMicrosoft(
+  clientId?: string | null,
+): Promise<MinecraftProfile> {
+  if (!isTauriRuntime()) {
+    throw new Error("微软登录需要在桌面应用中使用");
+  }
+
+  return invoke<MinecraftProfile>("sign_in_microsoft", {
+    clientId: clientId ?? null,
+  });
+}
+
+export async function refreshMicrosoftAccount(): Promise<MinecraftProfile> {
+  if (!isTauriRuntime()) {
+    throw new Error("微软账号刷新需要在桌面应用中使用");
+  }
+
+  return invoke<MinecraftProfile>("refresh_microsoft_account");
+}
+
+export async function signOutMicrosoft(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+
+  await invoke("sign_out_microsoft");
 }
 
 export async function getInstances(): Promise<InstanceList> {
@@ -434,6 +492,12 @@ export async function subscribeToLauncherEvents(
     }),
     listen<JavaInstallPayload>("launcher://java-install", (event) => {
       handlers.onJavaInstall(event.payload);
+    }),
+    listen<DeviceCodePrompt>("launcher://auth-device-code", (event) => {
+      handlers.onAuthDeviceCode(event.payload);
+    }),
+    listen<MinecraftProfile>("launcher://account-changed", (event) => {
+      handlers.onAccountChanged(event.payload);
     }),
   ]);
 
