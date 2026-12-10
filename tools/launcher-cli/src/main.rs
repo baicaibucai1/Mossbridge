@@ -290,6 +290,7 @@ fn pack_export(args: &[String]) -> Result<()> {
         loader,
         server: flags.get("server").cloned(),
         server_name: flags.get("server-name").cloned(),
+        auto_join: !flags.contains_key("no-auto-join"),
         include_user_files: flags.contains_key("include-user-files"),
     };
     let report = export_instance_mrpack(&root, &output, &options, |progress| {
@@ -468,6 +469,7 @@ fn launch_command(args: &[String]) -> Result<()> {
         game_dir,
         server,
         auth,
+        environment: Vec::new(),
     };
 
     if flags.contains_key("dry-run") {

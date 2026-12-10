@@ -79,6 +79,7 @@ pub fn build(options: &PackOptions) -> Result<()> {
         schema_version: PACK_METADATA_SCHEMA_VERSION,
         server: server.clone(),
         name: Some(name.clone()),
+        auto_join: options.auto_join,
     };
     validate_pack_server_metadata(&metadata).context("generated server metadata is invalid")?;
 
@@ -108,6 +109,7 @@ pub fn build(options: &PackOptions) -> Result<()> {
     println!("name:    {name}");
     println!("version: {pack_version}");
     println!("server:  {server}");
+    println!("autoJoin:{:>2}", options.auto_join);
     println!("files:   {}", files.len());
     println!("bytes:   {total_bytes}");
     Ok(())
@@ -261,7 +263,8 @@ mod tests {
             minecraft: "1.21.1".to_string(),
             loader_kind: LoaderKind::NeoForge,
             loader_version: "21.1.268".to_string(),
-            server: "mc3.rhymc.com:35383".to_string(),
+            server: "mc.example.com:35383".to_string(),
+            auto_join: true,
             exclude: Vec::new(),
         })
         .expect("build pack");
@@ -295,8 +298,9 @@ mod tests {
             .expect("metadata entry")
             .read_to_string(&mut metadata)
             .expect("read metadata");
-        assert!(metadata.contains("\"server\": \"mc3.rhymc.com:35383\""));
+        assert!(metadata.contains("\"server\": \"mc.example.com:35383\""));
         assert!(metadata.contains("\"name\": \"Rhyme MC\""));
+        assert!(metadata.contains("\"autoJoin\": true"));
 
         let mut manifest = String::new();
         archive

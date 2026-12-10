@@ -1,3 +1,4 @@
+mod accounts;
 mod args;
 mod builder;
 mod pack;

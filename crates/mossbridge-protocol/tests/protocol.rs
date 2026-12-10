@@ -1,7 +1,9 @@
 use mossbridge_protocol::{
-    LoaderKind, LoaderRef, ManifestSide, PACK_CATALOG_SCHEMA_VERSION, PackCatalog,
-    PackCatalogEntry, ServerFile, compute_revision, validate_external_download_url,
-    validate_file_entries, validate_pack_catalog, validate_relative_path,
+    AccountMode, LoaderKind, LoaderRef, ManifestSide, PACK_CATALOG_SCHEMA_VERSION, PackCatalog,
+    PackCatalogEntry, ServerFile, SkinModel, compute_revision, device_proof_from_token,
+    normalize_device_proof, normalize_recovery_code, validate_device_name, validate_device_token,
+    validate_external_download_url, validate_file_entries, validate_pack_catalog,
+    validate_player_name, validate_relative_path, validate_skin_hash, validate_skin_model,
 };
 
 fn file(path: &str) -> ServerFile {
@@ -77,6 +79,7 @@ fn revision_is_stable_for_the_same_manifest_input() {
         "1.21.1",
         Some(&loader),
         "play.example.com:25565",
+        Some(true),
         &files,
     )
     .unwrap();
@@ -86,6 +89,7 @@ fn revision_is_stable_for_the_same_manifest_input() {
         "1.21.1",
         Some(&loader),
         "play.example.com:25565",
+        Some(true),
         &files,
     )
     .unwrap();
@@ -160,4 +164,63 @@ fn rejects_unsafe_or_duplicate_pack_entries() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn validates_account_modes_and_game_names() {
+    assert!(AccountMode::Offline.allows_offline_players());
+    assert!(AccountMode::Mixed.allows_offline_players());
+    assert!(!AccountMode::Managed.allows_offline_players());
+    assert!(AccountMode::Managed.requires_managed_account());
+
+    assert!(validate_player_name("Steve_123").is_ok());
+    assert!(validate_player_name("../Steve").is_err());
+    assert!(validate_player_name("ab").is_err());
+    assert!(validate_player_name("abcdefghijklmnopq").is_err());
+}
+
+#[test]
+fn normalizes_recovery_codes_and_tokens() {
+    assert_eq!(normalize_recovery_code(" ab-cd 2f ").unwrap(), "ABCD2F");
+    assert!(normalize_recovery_code("ABC").is_err());
+    assert!(normalize_recovery_code("ABC$EF").is_err());
+
+    let token = "a".repeat(64);
+    assert!(validate_device_token(&token).is_ok());
+    assert!(validate_device_token("abc").is_err());
+    assert!(validate_skin_hash(&"b".repeat(64)).is_ok());
+    assert!(validate_skin_hash("xyz").is_err());
+}
+
+#[test]
+fn derives_and_normalizes_device_proofs() {
+    let token = "b".repeat(64);
+    let proof = device_proof_from_token(&token).unwrap();
+    assert_eq!(proof.len(), 36);
+    let normalized = normalize_device_proof(&proof).unwrap();
+    assert_eq!(normalized.len(), 32);
+    assert_eq!(proof.chars().nth(14), Some('8'));
+    assert!(matches!(
+        normalized.as_bytes()[16],
+        b'8' | b'9' | b'a' | b'b'
+    ));
+    assert_eq!(
+        normalize_device_proof(&proof.to_ascii_uppercase()).unwrap(),
+        normalize_device_proof(&proof).unwrap()
+    );
+    assert!(normalize_device_proof("not-a-proof").is_err());
+    let mut wrong_version = normalized.into_bytes();
+    wrong_version[12] = b'4';
+    assert!(normalize_device_proof(std::str::from_utf8(&wrong_version).unwrap()).is_err());
+    assert!(device_proof_from_token("short").is_err());
+}
+
+#[test]
+fn validates_device_names_and_skin_models() {
+    assert!(validate_device_name("Windows Desktop").is_ok());
+    assert!(validate_device_name("").is_err());
+    assert!(validate_device_name("bad\nname").is_err());
+    assert_eq!(validate_skin_model("").unwrap(), SkinModel::Classic);
+    assert_eq!(validate_skin_model("SLIM").unwrap(), SkinModel::Slim);
+    assert!(validate_skin_model("wide").is_err());
 }

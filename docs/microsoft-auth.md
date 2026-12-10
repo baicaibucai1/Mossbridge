@@ -56,7 +56,7 @@ Microsoft device code
 target\debug\launcher-cli.exe auth status
 target\debug\launcher-cli.exe auth login
 target\debug\launcher-cli.exe auth refresh
-target\debug\launcher-cli.exe launch --version neoforge-21.1.268 --root .minecraft-test --online --server mcp16.rhymc.com:1083
+target\debug\launcher-cli.exe launch --version neoforge-21.1.268 --root .minecraft-test --online --server play.example.com:25565
 target\debug\launcher-cli.exe auth logout
 ```
 

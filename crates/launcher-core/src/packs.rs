@@ -108,6 +108,7 @@ pub struct PackDescriptor {
     pub loader: Option<LoaderRef>,
     pub server: Option<String>,
     pub server_name: Option<String>,
+    pub auto_join: bool,
     pub files: Vec<PackFile>,
     pub overrides: Vec<PackOverride>,
     pub packages: Vec<PackPackage>,
@@ -185,6 +186,7 @@ pub struct PackExportOptions {
     pub loader: Option<LoaderRef>,
     pub server: Option<String>,
     pub server_name: Option<String>,
+    pub auto_join: bool,
     pub include_user_files: bool,
 }
 
@@ -504,7 +506,8 @@ fn parse_modrinth_pack(
     let mut missing = Vec::new();
     let files = parse_pack_files(index.files, &mut warnings)?;
     let overrides = collect_overrides(entries, &location.root)?;
-    let (server, server_name) = read_pack_server_metadata(archive, entries, &mut warnings);
+    let (server, server_name, auto_join) =
+        read_pack_server_metadata(archive, entries, &mut warnings);
     let (game_version, loader) =
         resolve_dependencies(&index.dependencies, &mut warnings, &mut missing)?;
 
@@ -543,6 +546,7 @@ fn parse_modrinth_pack(
         loader,
         server,
         server_name,
+        auto_join: auto_join.unwrap_or(true),
         files,
         overrides,
         packages: Vec::new(),
@@ -725,7 +729,8 @@ fn parse_curseforge_pack(
         }
     };
     let overrides = collect_overrides_in(entries, &location.root, &overrides_dir)?;
-    let (server, server_name) = read_pack_server_metadata(archive, entries, &mut warnings);
+    let (server, server_name, auto_join) =
+        read_pack_server_metadata(archive, entries, &mut warnings);
 
     let name = if manifest.name.trim().is_empty() {
         missing.push("name".to_string());
@@ -781,6 +786,7 @@ fn parse_curseforge_pack(
         loader,
         server,
         server_name,
+        auto_join: auto_join.unwrap_or(true),
         files: Vec::new(),
         overrides,
         packages,
@@ -882,7 +888,8 @@ fn parse_multimc_pack(
         .unwrap_or_else(|| archive_name(path, &location.root));
     let mut warnings = Vec::new();
     let mut missing = vec!["packVersion".to_string()];
-    let (server, server_name) = read_pack_server_metadata(archive, entries, &mut warnings);
+    let (server, server_name, auto_join) =
+        read_pack_server_metadata(archive, entries, &mut warnings);
     if !has_instance {
         warnings.push("缺少 instance.cfg，可能不是完整的 MultiMC / Prism 实例".to_string());
     }
@@ -930,6 +937,7 @@ fn parse_multimc_pack(
         loader,
         server,
         server_name,
+        auto_join: auto_join.unwrap_or(true),
         files: Vec::new(),
         overrides: Vec::new(),
         packages: Vec::new(),
@@ -968,7 +976,8 @@ fn parse_complete_zip(
 
     let mut warnings = Vec::new();
     let mut missing = vec!["packVersion".to_string()];
-    let (server, server_name) = read_pack_server_metadata(archive, entries, &mut warnings);
+    let (server, server_name, auto_join) =
+        read_pack_server_metadata(archive, entries, &mut warnings);
     let (game_version, loader, profile_count, vanilla_confirmed) =
         infer_complete_zip_metadata(archive, entries, index, &layout.root, &mut warnings);
     if game_version.is_none() {
@@ -1034,6 +1043,7 @@ fn parse_complete_zip(
         loader,
         server,
         server_name,
+        auto_join: auto_join.unwrap_or(true),
         files: Vec::new(),
         overrides: Vec::new(),
         packages: Vec::new(),
@@ -1562,7 +1572,7 @@ fn read_pack_server_metadata(
     archive: &mut ZipArchive<File>,
     entries: &[ArchiveEntry],
     warnings: &mut Vec<String>,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, Option<bool>) {
     let suffix = format!("/{PACK_METADATA_PATH}");
     let mut candidates = entries
         .iter()
@@ -1574,7 +1584,7 @@ fn read_pack_server_metadata(
         })
         .collect::<Vec<_>>();
     if candidates.is_empty() {
-        return (None, None);
+        return (None, None, None);
     }
     candidates.sort_by_key(|entry| pack_server_metadata_priority(&entry.name));
     let candidate = candidates[0];
@@ -1590,7 +1600,7 @@ fn read_pack_server_metadata(
             "服务器元数据 {} 超过 {} 字节，已忽略",
             candidate.name, MAX_PACK_METADATA_BYTES
         ));
-        return (None, None);
+        return (None, None, None);
     }
 
     let metadata: PackServerMetadata = match read_json_entry(
@@ -1602,7 +1612,7 @@ fn read_pack_server_metadata(
         Ok(metadata) => metadata,
         Err(error) => {
             warnings.push(format!("无法读取服务器元数据 {}：{error}", candidate.name));
-            return (None, None);
+            return (None, None, None);
         }
     };
     if let Err(error) = validate_pack_server_metadata(&metadata) {
@@ -1610,14 +1620,18 @@ fn read_pack_server_metadata(
             "服务器元数据 {} 未通过校验：{error}",
             candidate.name
         ));
-        return (None, None);
+        return (None, None, None);
     }
 
     let server_name = metadata
         .name
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty());
-    (Some(metadata.server.trim().to_string()), server_name)
+    (
+        Some(metadata.server.trim().to_string()),
+        server_name,
+        Some(metadata.auto_join),
+    )
 }
 
 fn pack_server_metadata_priority(name: &str) -> (u8, usize) {
@@ -2790,6 +2804,7 @@ where
                     .filter(|name| !name.is_empty())
                     .map(str::to_string)
                     .or_else(|| Some(name.to_string())),
+                auto_join: options.auto_join,
             };
             validate_pack_server_metadata(&metadata)?;
             Ok::<_, anyhow::Error>(metadata)
@@ -3322,22 +3337,23 @@ mod tests {
             &[
                 (
                     "overrides/.mossbridge/server.json",
-                    br#"{"schemaVersion":1,"server":"mc3.rhymc.com:35383","name":"Rhyme MC"}"#,
+                    br#"{"schemaVersion":1,"server":"mc.example.com:35383","name":"Example Server","autoJoin":false}"#,
                 ),
                 ("overrides/config/example.toml", b"enabled = true"),
             ],
         );
 
         let descriptor = inspect_pack(&path).expect("recognize pack");
-        assert_eq!(descriptor.server.as_deref(), Some("mc3.rhymc.com:35383"));
-        assert_eq!(descriptor.server_name.as_deref(), Some("Rhyme MC"));
+        assert_eq!(descriptor.server.as_deref(), Some("mc.example.com:35383"));
+        assert_eq!(descriptor.server_name.as_deref(), Some("Example Server"));
+        assert!(!descriptor.auto_join);
         assert_eq!(descriptor.overrides.len(), 1);
         assert_eq!(descriptor.overrides[0].path, "config/example.toml");
         assert!(
             descriptor
                 .evidence
                 .iter()
-                .any(|line| line.contains("mc3.rhymc.com:35383"))
+                .any(|line| line.contains("mc.example.com:35383"))
         );
 
         fs::remove_file(path).expect("remove test pack");
@@ -3805,8 +3821,9 @@ mod tests {
                 kind: LoaderKind::NeoForge,
                 version: "21.1.268".to_string(),
             }),
-            server: Some("mc3.rhymc.com:35383".to_string()),
+            server: Some("mc.example.com:35383".to_string()),
             server_name: Some("Rhyme MC".to_string()),
+            auto_join: true,
             include_user_files: false,
         };
 
@@ -3822,8 +3839,9 @@ mod tests {
             descriptor.loader.expect("loader").kind,
             LoaderKind::NeoForge
         );
-        assert_eq!(descriptor.server.as_deref(), Some("mc3.rhymc.com:35383"));
+        assert_eq!(descriptor.server.as_deref(), Some("mc.example.com:35383"));
         assert_eq!(descriptor.server_name.as_deref(), Some("Rhyme MC"));
+        assert!(descriptor.auto_join);
         assert_eq!(descriptor.overrides.len(), 2);
 
         let imported_root = temporary_game_root("export-import");
@@ -3867,6 +3885,7 @@ mod tests {
             loader: None,
             server: None,
             server_name: None,
+            auto_join: true,
             files: vec![
                 super::PackFile {
                     path: "mods/one.jar".to_string(),

@@ -1,5 +1,5 @@
 [Unit]
-Description=Mossbridge client update manifest server
+Description=Mossbridge client update and server account service
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,9 @@ Type=simple
 User=mossbridge
 Group=mossbridge
 WorkingDirectory=/opt/mossbridge
-ExecStart=/opt/mossbridge/mossbridge-server serve --root /opt/mossbridge/public --bind 0.0.0.0 --port 35384
+StateDirectory=mossbridge
+StateDirectoryMode=0700
+ExecStart=/opt/mossbridge/mossbridge-server serve --root /opt/mossbridge/public --bind 0.0.0.0 --port 35384 --accounts-dir /var/lib/mossbridge/accounts
 Restart=on-failure
 RestartSec=3
 UMask=0027

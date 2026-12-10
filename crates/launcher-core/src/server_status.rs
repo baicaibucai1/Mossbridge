@@ -325,8 +325,8 @@ mod tests {
     #[test]
     fn parses_host_port_forms() {
         assert_eq!(
-            parse_server_address("mcp16.rhymc.com:1083").expect("host and port"),
-            ("mcp16.rhymc.com".to_string(), 1083)
+            parse_server_address("play.example.com:25565").expect("host and port"),
+            ("play.example.com".to_string(), 25565)
         );
         assert_eq!(
             parse_server_address("play.example.com").expect("default port"),

@@ -26,15 +26,16 @@
 4. `https://<host>/.well-known/mossbridge.json`
 5. `http://<host>/.well-known/mossbridge.json`
 
-例如 Minecraft 地址为 `mc3.rhymc.com:35383`，首选清单地址就是：
+例如 Minecraft 地址为 `mc.example.com:35383`，首选清单地址就是：
 
 ```text
-https://mc3.rhymc.com:35384/manifest.json
+https://mc.example.com:35384/manifest.json
 ```
 
 HTTPS 不存在时可以回退到 HTTP，但 UI 会显示“更新源使用 HTTP”的警告。单个 HTTP 请求超时为 2 秒，整轮探测最多持续 5 秒。连接被拒绝或地址不存在视为“不支持”，不会阻止连接普通服务器。
 
 清单中的 `server` 必须与用户填写的服务器地址一致；只比较主机名和端口，不信任任意网页返回的清单。
+`autoJoin` 控制启动后是否直接进入这个服务器，缺省为 `true`。客户端会在同步检查时更新实例设置，实际启动参数由后端按该值生成。
 
 清单请求最多跟随 3 次同主机重定向，禁止跨主机跳转和 HTTPS 降级。更新服务必须监听在 Minecraft 游戏端口的下一个端口，或者通过 `/.well-known/mossbridge.json` 暴露；否则客户端无法发现。
 
@@ -52,6 +53,7 @@ HTTPS 不存在时可以回退到 HTTP，但 UI 会显示“更新源使用 HTTP
     "version": "21.1.268"
   },
   "server": "play.example.com:25565",
+  "autoJoin": true,
   "generatedAt": "2026-12-09T06:05:40Z",
   "fileCount": 2,
   "totalBytes": 123456,
@@ -146,7 +148,7 @@ target\release\mossbridge-server.exe build `
   --minecraft 1.21.1 `
   --loader-kind neoforge `
   --loader-version 21.1.268 `
-  --server mcp16.rhymc.com:1083
+  --server play.example.com:25565
 ```
 
 外部下载链接：
@@ -235,12 +237,13 @@ Authorization: Bearer <访问密钥>
 ```json
 {
   "schemaVersion": 1,
-  "server": "mc3.rhymc.com:35383",
-  "name": "Rhyme MC"
+  "server": "mc.example.com:35383",
+  "name": "Rhyme MC",
+  "autoJoin": true
 }
 ```
 
-客户端识别整合包时会读取并校验该文件，把地址和名称展示在识别结果中，并在创建实例时自动填入服务器地址，无需用户再次输入。来自 `/v1/packs` 的下载还会使用目录响应的 `server` 字段作为回退，因此没有内嵌元数据的标准 `.mrpack` 也能从受支持的服务器自动获得地址。
+客户端识别整合包时会读取并校验该文件，把地址和名称展示在识别结果中，并在创建实例时自动填入服务器地址，无需用户再次输入。`autoJoin` 缺省为 `true`；服务器设为 `false` 时，Minecraft 会启动到主界面，不会传入 `--quickPlayMultiplayer`。来自 `/v1/packs` 的下载还会使用目录响应的 `server` 字段作为回退，因此没有内嵌元数据的标准 `.mrpack` 也能从受支持的服务器自动获得地址。
 
 `.mossbridge/` 不会被安装到游戏目录；它只用于整合包识别和实例配置。服务端生成示例：
 
@@ -249,7 +252,13 @@ mossbridge-server pack `
   --root D:\MossbridgeClient `
   --out D:\MossbridgePacks `
   --pack-version 1.5.1 `
-  --server mc3.rhymc.com:35383
+  --server mc.example.com:35383
+```
+
+若服务器希望玩家先进入游戏主界面，再手工选择服务器：
+
+```powershell
+mossbridge-server pack ... --no-auto-join
 ```
 
 完整参数见 [`tools/server-cli/README.md`](../tools/server-cli/README.md)。

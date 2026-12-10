@@ -1,10 +1,10 @@
 # Mossbridge Server CLI
 
-Mossbridge 项目的正式服务端组件。它把一份客户端文件目录转换成可校验的更新清单，并通过只读 HTTP 服务提供给启动器。
+Mossbridge 项目的正式服务端组件。它把一份客户端文件目录转换成可校验的更新清单，通过 HTTP 提供更新文件、整合包目录和服务端账户 API。
 
-服务端和客户端共享 [`mossbridge-protocol`](../../crates/mossbridge-protocol/src/lib.rs) 中的清单数据结构、路径规则和 URL 校验。Linux 发布产物是静态 musl 单文件，不依赖 Python、JVM 或其他运行时。
+服务端和客户端共享 [`mossbridge-protocol`](../../crates/mossbridge-protocol/src/lib.rs) 中的清单/账户数据结构、路径规则和 URL 校验。Linux 发布产物是静态 musl 单文件，不依赖 Python、JVM 或其他运行时。
 
-完整协议见 [`docs/server-sync.md`](../../docs/server-sync.md)。
+清单同步协议见 [`docs/server-sync.md`](../../docs/server-sync.md)；账户 API 见下文。
 
 ## 构建
 
@@ -43,7 +43,7 @@ target\release\mossbridge-server.exe build `
   --minecraft 1.21.1 `
   --loader-kind neoforge `
   --loader-version 21.1.268 `
-  --server mcp16.rhymc.com:1083
+  --server play.example.com:25565
 ```
 
 输出目录结构：
@@ -61,6 +61,7 @@ MossbridgeUpdate/
 
 - 计算每个文件的 SHA-256 和大小。
 - 生成稳定的 `revision`，客户端可据此判断是否有更新。
+- 默认声明 `autoJoin: true`，客户端启动后直接进入服务器；传入 `--no-auto-join` 可改为进入游戏主界面。
 - 默认排除存档、日志、截图、崩溃报告和用户选项等本地文件。
 - 拒绝符号链接、路径穿越、Windows 保留文件名、大小写冲突以及文件/目录同名。
 - 校验服务器地址、加载器类型、外部 URL 和公告字段。
@@ -112,7 +113,7 @@ target\release\mossbridge-server.exe serve `
 https://<server>:<game-port + 1>/manifest.json
 ```
 
-例如游戏地址是 `mc3.rhymc.com:35383`，发布服务就应监听 `35384`。也可以把清单反向代理到 `https://<server>/.well-known/mossbridge.json`。
+例如游戏地址是 `mc.example.com:35383`，发布服务就应监听 `35384`。也可以把清单反向代理到 `https://<server>/.well-known/mossbridge.json`。
 
 ## 发布整合包目录
 
@@ -135,7 +136,7 @@ target\release\mossbridge-server.exe serve --root D:\MossbridgeUpdate --packs-di
 
 也可以显式传入 `--access-key`，但只建议在临时联调时使用。服务启动日志只显示鉴权是否启用，不会打印密钥。
 
-访问密钥必须是 8–512 位可见 ASCII 字符；服务本身只提供 HTTP，公网部署必须在前面配置 HTTPS 反向代理，否则 Bearer 密钥会以明文经过网络。
+访问密钥必须是 8–512 位可见 ASCII 字符。配置后，整合包目录和账户登记接口都要求同一个 Bearer 密钥；账户配置、换绑、设备令牌接口和登录校验不受此密钥限制。服务本身只提供 HTTP，公网部署必须在前面配置 HTTPS 反向代理，否则 Bearer 密钥和设备令牌会以明文经过网络。
 
 接口：
 
@@ -157,13 +158,76 @@ Authorization: Bearer <访问密钥>
 
 `--packs-dir` 必须位于 `--root` 发布目录之外，否则服务会拒绝启动，防止整合包通过静态文件路由绕过 Bearer 鉴权。静态文件路由只公开 `manifest.json`、`files/` 和 `.well-known/mossbridge.json`。
 
+## 服务端账户
+
+账户数据目录必须位于发布目录之外，默认是相对当前工作目录的 `.mossbridge-accounts`：
+
+```powershell
+$env:MOSSBRIDGE_ACCESS_KEY = "<至少 8 位的登记密钥>"
+target\release\mossbridge-server.exe serve `
+  --root D:\MossbridgeUpdate `
+  --bind 0.0.0.0 `
+  --port 35384 `
+  --accounts-dir D:\MossbridgeAccounts `
+  --account-mode mixed
+```
+
+模式：
+
+- `offline`：默认值。游客可以登录，但不能占用已登记的游戏名；已登记设备仍可读取账户资料和皮肤。
+- `mixed`：游客和已登记设备都可以登录；但游客不能占用已经登记的游戏名。
+- `managed`：只允许持有有效设备令牌的账户，游客登录会被拒绝。该模式必须同时配置 `--access-key`，否则 CLI 拒绝启动。
+
+三种模式都会提供账户登记、资料和皮肤接口；模式只决定登录校验时是否允许游客以及游客能否占用已登记游戏名。
+
+`/v1/session/verify` 返回 `allowed`、`mode`、可选 `account` 和拒绝原因。请求可以携带长期 `deviceToken`，也可以携带登录桥接使用的 `deviceProof`；`deviceProof` 是设备令牌做域分离派生的 UUID v8 证明，不会替代令牌本身。`managed` 模式没有有效凭证时一定返回 `allowed: false`；`offline` 和 `mixed` 接受游客。普通 UUID 不再被误判为证明，桥接只把 UUID v8 作为 Mossbridge 登录证明。
+
+NeoForge 1.21.1 离线服务端可配合 [`server-bridge`](../../server-bridge/README.md) 在登录阶段校验 `deviceProof`，并把 GameProfile 替换为账户的稳定 UUID。启动器不会把原始设备令牌传给游戏进程。
+
+账户目录结构：
+
+```text
+MossbridgeAccounts/
+  accounts.json
+  skins/
+    <sha256>.png
+```
+
+`accounts.json` 只保存 Argon2id 换绑码哈希、SHA-256 设备令牌哈希和独立的登录证明哈希，不保存换绑码、设备令牌或登录证明明文。条目包含 `accountId`、`playerName`、`playerUuid`、`recoveryHash`、`deviceTokenHash`、`deviceProofHash`、`deviceName`、`skin`、`createdAt` 和 `updatedAt`；`playerUuid` 始终等于稳定的 `accountId`。当前存储格式为版本 2，旧版本账户文件需要重新登记。
+
+接口：
+
+- `GET /v1/accounts/config`：公开账户配置。
+- `POST /v1/accounts/enroll`：登记账户；配置访问密钥时必须携带 `Authorization: Bearer <key>`。
+- `POST /v1/accounts/rebind`：使用 6 位换绑码换绑设备，公开但严格限速；成功后会立即替换旧设备令牌。
+- `GET /v1/accounts/me`：使用设备令牌读取当前账户。
+- `PATCH /v1/accounts/me`：使用设备令牌改名，请求体为 `{"playerName":"NewName"}`。
+- `PUT /v1/accounts/me/skin?model=classic|slim`：原始 PNG 请求体，上限 256 KiB；只接受 64x64 或 64x32。
+- `DELETE /v1/accounts/me/skin`：移除当前皮肤引用。
+- `GET /v1/profiles/<name>`：公开账户资料，游戏名大小写不敏感。
+- `GET /v1/skins/<sha256>.png`：公开皮肤文件，内容寻址并可长期缓存。
+- `POST /v1/session/verify`：登录桥接校验，请求体包含 `deviceToken` 或 `deviceProof`，以及可选 `playerName`。
+
+设备令牌是 64 位十六进制字符串，只在登记或换绑成功时返回一次，客户端应保存到系统凭据库。换绑码由无歧义字符表生成，不包含 `I`、`O`、`0`、`1`；换绑码输入会自动忽略空格、连字符并转为大写。
+
+HTTP 写入限制：JSON 请求体最大 64 KiB，皮肤请求体最大 256 KiB，请求头最大 16 KiB。服务只支持 `Content-Length`，拒绝 `Transfer-Encoding`。皮肤文件按 SHA-256 内容寻址保存；删除账户皮肤会清除引用，并在没有其他账户引用该哈希时删除对应文件。
+
+安全建议：
+
+- 公网部署必须使用 HTTPS 反向代理，并限制管理端对 `accounts.json` 的读取权限。
+- 配置 `--access-key`，避免任何人都能登记新游戏名。
+- 定期备份 `accounts.json` 和 `skins/`；丢失换绑码后没有邮箱或密码找回流程。
+- 皮肤和公开资料对所有人可见，不要上传含隐私内容的图片。
+- 当前皮肤由启动器账户中心预览；Minecraft 原版不接受未签名的服务器皮肤属性，游戏内皮肤同步需要后续客户端组件。
+- 换绑接口默认按来源 IP 每 15 分钟最多 5 次，并设有全局上限；反向代理后的所有请求可能共享同一个来源 IP。
+
 健康检查：
 
 ```text
 http://<server>:35384/healthz
 ```
 
-服务只允许读取输出目录中的普通文件，目录列表关闭。清单使用 `no-cache`；内容寻址文件使用 `public, max-age=31536000, immutable`；404 和错误响应使用 `no-store`。
+静态路由只允许读取输出目录中的普通文件，目录列表关闭。账户路由可以写入 `--accounts-dir`。清单使用 `no-cache`；内容寻址文件和皮肤使用 `public, max-age=31536000, immutable`；账户响应、404 和错误响应使用 `no-store`。
 
 旧版本的内容寻址文件不会在每次构建时自动删除，可按需清理 `files/` 下不再被 `manifest.json` 引用的哈希目录。
 
@@ -182,7 +246,7 @@ target\release\mossbridge-server.exe pack `
   --minecraft 1.21.1 `
   --loader-kind neoforge `
   --loader-version 21.1.268 `
-  --server mc3.rhymc.com:35383
+  --server mc.example.com:35383
 ```
 
 输出文件为 `<输出目录>/mossbridge-<名称>-<版本>.mrpack`，其中 `files` 为空，客户端文件全部放在 `overrides/`。元数据格式为：
@@ -190,12 +254,13 @@ target\release\mossbridge-server.exe pack `
 ```json
 {
   "schemaVersion": 1,
-  "server": "mc3.rhymc.com:35383",
-  "name": "Rhyme MC"
+  "server": "mc.example.com:35383",
+  "name": "Rhyme MC",
+  "autoJoin": true
 }
 ```
 
-客户端识别后会自动使用该地址创建实例；安装时 `.mossbridge/` 会被排除，不会写入游戏目录。与 `build` 共用同一套排除规则：存档、日志、截图、`options.txt`、`servers.dat` 和启动器账号文件不会被打包。`pack` 的输出目录必须在源目录之外。
+客户端识别后会自动使用该地址创建实例，并按 `autoJoin` 决定启动后是否直接进入服务器；安装时 `.mossbridge/` 会被排除，不会写入游戏目录。若希望玩家先进入游戏主界面，在生成时追加 `--no-auto-join`。与 `build` 共用同一套排除规则：存档、日志、截图、`options.txt`、`servers.dat` 和启动器账号文件不会被打包。`pack` 的输出目录必须在源目录之外。
 
 默认服务是 HTTP，适合内网或临时联调。公网部署应在前面加 Nginx/Caddy HTTPS 反向代理；当前清单还没有签名。
 
@@ -205,7 +270,7 @@ target\release\mossbridge-server.exe pack `
 cargo test -p mossbridge-protocol -p mossbridge-server
 ```
 
-覆盖共享协议、路径冲突、URL 校验、构建、内容寻址、外部链接、篡改修复、HTTP 缓存头和目录列表关闭。
+覆盖共享协议、路径冲突、URL 校验、构建、内容寻址、外部链接、篡改修复、HTTP 缓存头、目录列表关闭、账户模式、重名冲突、换绑令牌轮换、皮肤校验和未授权访问。
 
 ## Linux systemd
 
@@ -218,4 +283,4 @@ systemctl daemon-reload
 systemctl enable --now mossbridge-update.service
 ```
 
-服务默认读取 `/opt/mossbridge/public`，监听 `35384`，并以无登录权限的 `mossbridge` 用户运行。若游戏端口不是 `35383`，需要同步修改 unit 中的 `--port`。
+服务默认读取 `/opt/mossbridge/public`，监听 `35384`，并把账户数据写入 systemd 管理的 `/var/lib/mossbridge/accounts`，以无登录权限的 `mossbridge` 用户运行。若游戏端口不是 `35383`，需要同步修改 unit 中的 `--port`。`StateDirectory=mossbridge` 会在 `ProtectSystem=strict` 下为该目录提供可写权限。

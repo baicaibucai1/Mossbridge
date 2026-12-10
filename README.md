@@ -9,8 +9,8 @@
 - 技术路线：Tauri 2 + Rust Core + React/TypeScript
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
-- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、微软设备码登录与安全凭据存储、Java 21 检测与 Temurin JRE 自动安装、NeoForge / Forge / Fabric / Quilt 运行时安装、客户端文件事务化安装与失败回滚、Modrinth `.mrpack` / CurseForge / 完整实例 ZIP 导入、MultiMC 识别、实例导出 `.mrpack`、服务端整合包目录与 Bearer 鉴权、整合包内置服务器地址、Tauri 签名自动更新、Mossbridge 客户端同步探测与服务端发布 CLI、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
-- 安装包：`target/release/bundle/nsis/Mossbridge_0.1.0_x64-setup.exe`
+- 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、Mossbridge 服务器托管账户与皮肤预览、微软设备码登录与安全凭据存储、Java 21 检测与 Temurin JRE 自动安装、NeoForge / Forge / Fabric / Quilt 运行时安装、客户端文件事务化安装与失败回滚、Modrinth `.mrpack` / CurseForge / 完整实例 ZIP 导入、MultiMC 识别、实例导出 `.mrpack`、服务端整合包目录与 Bearer 鉴权、整合包内置服务器地址、Tauri 签名自动更新、Mossbridge 客户端同步探测与服务端发布 CLI、NeoForge 登录桥接、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
+- 安装包：`target/release/bundle/nsis/Mossbridge_0.1.2_x64-setup.exe`
 - 最后更新：2026-12-10
 
 ## 产品原则
@@ -22,6 +22,8 @@
 - [Mossbridge 架构与 V1 范围](docs/architecture.md)
 - [客户端同步协议](docs/server-sync.md)
 - [微软登录](docs/microsoft-auth.md)
+- [服务器账户与皮肤](docs/accounts.md)
+- [NeoForge 登录桥接](server-bridge/README.md)
 - [Spike 计划](docs/spike-plan.md)
 - [白底图标](docs/icon-concepts/mossbridge-icon-white.svg)
 - [黑底图标](docs/icon-concepts/mossbridge-icon-black.svg)
@@ -55,6 +57,14 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
 
 ## 开发与构建
 
+只调整界面时优先使用浏览器预览，不必反复启动或编译 Tauri：
+
+```powershell
+pnpm dev
+```
+
+打开 <http://127.0.0.1:1420/>。浏览器预览会使用演示状态，不探测本机 Java，也不会启动游戏；修改 `src/` 后会即时热更新。功能完成后仍需执行 `pnpm build` 和 `pnpm tauri build` 验证桌面产物。
+
 ```powershell
 pnpm install
 pnpm tauri dev
@@ -76,10 +86,10 @@ target\debug\launcher-cli.exe doctor
 target\debug\launcher-cli.exe auth status
 target\debug\launcher-cli.exe auth login
 target\debug\launcher-cli.exe java install --root .minecraft-test
-target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048 --server mcp16.rhymc.com:1083
+target\debug\launcher-cli.exe launch --version 1.21.1 --root .minecraft-test --username Dev --memory 2048 --server play.example.com:25565
 target\debug\launcher-cli.exe pack inspect <file.mrpack|zip>
-target\debug\launcher-cli.exe server sync mc3.rhymc.com:35383 --root .minecraft-test
-target\debug\launcher-cli.exe server update mc3.rhymc.com:35383 --root .minecraft-test
+target\debug\launcher-cli.exe server sync mc.example.com:35383 --root .minecraft-test
+target\debug\launcher-cli.exe server update mc.example.com:35383 --root .minecraft-test
 ```
 
 服务端 CLI 位于 [`tools/server-cli`](tools/server-cli/README.md)，是项目的正式 Rust 组件。它生成内容寻址清单、校验客户端文件并提供只读 HTTP 服务；Linux 发布产物是静态 musl 单文件，不需要 Python 或其他运行时。运行测试：
@@ -108,9 +118,13 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 
 首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。未登录微软账户时使用离线用户名；登录后启动器会在每次启动前刷新微软令牌并使用正版档案。
 
-微软登录需要自有 Azure 应用 client ID。可在“设置 → 游戏账户 → Azure 应用 ID”填写，也可设置 `MOSSBRIDGE_MS_CLIENT_ID` 或在构建时提供同名环境变量。登录只把 refresh token 与公开档案写入 Windows Credential Manager，access token 仅存在内存中。Minecraft Services 对新 Azure 应用有独立准入要求，具体配置与验证方法见 [微软登录](docs/microsoft-auth.md)。
+服务器账户在左侧账户页管理。服务端 CLI 的 `offline`、`managed`、`mixed` 模式都可以登记账户；`managed` 必须配置访问密钥。创建时会显示一次 6 位换绑码，设备令牌保存在 Windows 凭据管理器。托管账户支持改名、换绑和 PNG 皮肤上传；`mixed` 模式仍允许游客按原名进入。稳定 UUID 需要部署 [`server-bridge`](server-bridge/README.md)，否则原版离线服务端仍会按游戏名计算 UUID。原版客户端不接受未签名的服务器皮肤，因此皮肤目前只在启动器账户中心预览。详见 [服务器账户与皮肤](docs/accounts.md)。
 
-启动 1.21.1 时使用 Minecraft 的 `--quickPlayMultiplayer` 参数直接连接服务器，不进入单人游戏主界面。
+微软登录需要自有 Azure 应用 client ID。可在账户页填写 Azure 应用 ID，也可设置 `MOSSBRIDGE_MS_CLIENT_ID` 或在构建时提供同名环境变量。登录只把 refresh token 与公开档案写入 Windows Credential Manager，access token 仅存在内存中。Minecraft Services 对新 Azure 应用有独立准入要求，具体配置与验证方法见 [微软登录](docs/microsoft-auth.md)。
+
+服务器默认在启动 1.21.1 时使用 Minecraft 的 `--quickPlayMultiplayer` 参数直接连接，不进入单人游戏主界面。服务端可通过清单或整合包元数据设置 `autoJoin: false`，让客户端只启动到主界面。
+
+设置中的“游戏偏好”统一管理 Minecraft 显示语言、鼠标灵敏度和主音量，默认值分别为简体中文、50% 和 100%。这些偏好对所有实例一致；启动前会以事务方式更新当前实例 `options.txt` 的 `lang:`、`mouseSensitivity:` 和 `soundCategory_master:`，保留画面、按键等其他游戏设置。
 
 整合包识别支持四类包体：
 
@@ -141,4 +155,4 @@ $env:MOSSBRIDGE_PROXY = "http://127.0.0.1:7890"
 
 ## 下一步
 
-CurseForge、完整 ZIP、Forge、Fabric、Quilt、实例导出、安装回滚、整合包内置服务器地址和自动更新已完成。剩余阻塞项是 S4 微软登录的真实联调：需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft Services。
+CurseForge、完整 ZIP、Forge、Fabric、Quilt、实例导出、安装回滚、整合包内置服务器地址、服务器账户与自动更新已完成；NeoForge 登录桥接已提供可构建源码，仍需在实际 NeoForge 服务端完成登录联调。剩余阻塞项是 S4 微软登录的真实联调：需要自有 Azure 应用 client ID，并确认应用获准调用 Minecraft Services。

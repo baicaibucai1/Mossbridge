@@ -15,6 +15,7 @@ export interface LauncherStatus {
   instanceId: string;
   instanceName: string;
   instanceServer: string;
+  instanceAutoJoin: boolean;
   javaPath: string | null;
   javaVersion: string | null;
   javaError: string | null;
@@ -22,6 +23,11 @@ export interface LauncherStatus {
   javaInstallSupported: boolean;
   gameVersion: string;
   curseforgeKeyConfigured: boolean;
+}
+
+export interface SystemMemory {
+  totalMb: number;
+  availableMb: number;
 }
 
 export interface JavaInstallResult {
@@ -44,6 +50,7 @@ export interface GameInstance {
   gameRoot: string;
   minecraftVersion: string | null;
   loader: PackLoader | null;
+  autoJoin: boolean;
   active: boolean;
 }
 
@@ -56,6 +63,7 @@ export interface InstanceList {
 export interface CreateInstanceRequest {
   name: string;
   server: string;
+  autoJoin?: boolean;
   minecraftVersion?: string | null;
   loader?: PackLoader | null;
 }
@@ -66,6 +74,9 @@ export interface LaunchRequest {
   server: string | null;
   width: number;
   height: number;
+  language: string;
+  mouseSensitivity: number;
+  masterVolume: number;
   clientId?: string | null;
 }
 
@@ -81,6 +92,59 @@ export interface MinecraftProfile {
 export interface AccountStatus {
   configured: boolean;
   profile: MinecraftProfile | null;
+}
+
+export type AccountMode = "offline" | "managed" | "mixed";
+export type SkinModel = "classic" | "slim";
+
+export interface AccountSkin {
+  hash: string;
+  model: SkinModel;
+  url: string;
+  updatedAt: number;
+}
+
+export interface ServerAccountIdentity {
+  accountId: string;
+  playerName: string;
+  playerUuid: string;
+  skin: AccountSkin | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AccountServerConfig {
+  schemaVersion: number;
+  mode: AccountMode;
+  server: string | null;
+  enrollmentRequiresKey: boolean;
+  skinMaxBytes: number;
+}
+
+export interface ServerAccountView {
+  cliUrl: string;
+  server: string | null;
+  mode: AccountMode;
+  account: ServerAccountIdentity;
+  deviceName: string;
+  lastUsedAt: number;
+  active: boolean;
+}
+
+export interface ServerAccountList {
+  activeCliUrl: string | null;
+  accounts: ServerAccountView[];
+}
+
+export interface ServerAccountConnection {
+  config: AccountServerConfig;
+  accessKeyConfigured: boolean;
+  existingAccount: ServerAccountView | null;
+}
+
+export interface EnrollServerAccountResult {
+  account: ServerAccountView;
+  recoveryCode: string;
 }
 
 export interface DeviceCodePrompt {
@@ -114,6 +178,7 @@ export interface ServerSyncStatus {
   revision: string | null;
   minecraft: string | null;
   loader: PackLoader | null;
+  autoJoin: boolean | null;
   fileCount: number;
   missingFiles: number;
   mismatchedFiles: number;
@@ -160,6 +225,7 @@ export interface PackInspection {
   loader: PackLoader | null;
   server: string | null;
   serverName: string | null;
+  autoJoin: boolean;
   fileCount: number;
   clientFileCount: number;
   hashedFileCount: number;
@@ -222,6 +288,7 @@ export interface InstallPackInstanceRequest {
 export type StageKind =
   | "checking"
   | "downloading"
+  | "installing"
   | "preparing"
   | "launching"
   | "running"
@@ -257,19 +324,25 @@ interface LauncherEventHandlers {
 }
 
 const demoStatus: LauncherStatus = {
-  launcherVersion: "0.1.0",
+  launcherVersion: "0.1.2",
   dataRoot: "浏览器预览模式",
   installRoot: "浏览器预览模式",
   instanceId: "default",
   instanceName: "好友服务器",
-  instanceServer: "mcp16.rhymc.com:1083",
+  instanceServer: "play.example.com:25565",
+  instanceAutoJoin: true,
   javaPath: null,
   javaVersion: null,
   javaError: "浏览器预览模式不会探测本机 Java",
   javaRequiredMajor: 21,
-  javaInstallSupported: false,
+  javaInstallSupported: true,
   gameVersion: "1.21.1",
   curseforgeKeyConfigured: false,
+};
+
+const demoSystemMemory: SystemMemory = {
+  totalMb: 16 * 1024,
+  availableMb: 10 * 1024,
 };
 
 const demoInstances: InstanceList = {
@@ -279,10 +352,11 @@ const demoInstances: InstanceList = {
     {
       id: "default",
       name: "好友服务器",
-      server: "mcp16.rhymc.com:1083",
+      server: "play.example.com:25565",
       gameRoot: "浏览器预览模式",
       minecraftVersion: "1.21.1",
       loader: { kind: "neoForge", version: "21.1.268" },
+      autoJoin: true,
       active: true,
     },
   ],
@@ -306,6 +380,14 @@ export async function installJava(): Promise<JavaInstallResult> {
   }
 
   return invoke<JavaInstallResult>("install_java");
+}
+
+export async function getSystemMemory(): Promise<SystemMemory> {
+  if (!isTauriRuntime()) {
+    return demoSystemMemory;
+  }
+
+  return invoke<SystemMemory>("get_system_memory");
 }
 
 export async function getAccountStatus(): Promise<AccountStatus> {
@@ -342,6 +424,137 @@ export async function signOutMicrosoft(): Promise<void> {
   }
 
   await invoke("sign_out_microsoft");
+}
+
+export async function listServerAccounts(): Promise<ServerAccountList> {
+  if (!isTauriRuntime()) {
+    return { activeCliUrl: null, accounts: [] };
+  }
+
+  return invoke<ServerAccountList>("list_server_accounts");
+}
+
+export async function connectServerAccount(
+  cliUrl: string,
+  accessKey: string | null,
+): Promise<ServerAccountConnection> {
+  if (!isTauriRuntime()) {
+    throw new Error("服务器账户需要在桌面应用中连接");
+  }
+
+  return invoke<ServerAccountConnection>("connect_server_account", {
+    cliUrl,
+    accessKey,
+  });
+}
+
+export async function enrollServerAccount(
+  cliUrl: string,
+  playerName: string,
+  deviceName?: string | null,
+): Promise<EnrollServerAccountResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("服务器账户登记需要在桌面应用中完成");
+  }
+
+  return invoke<EnrollServerAccountResult>("enroll_server_account", {
+    cliUrl,
+    playerName,
+    deviceName: deviceName ?? null,
+  });
+}
+
+export async function rebindServerAccount(
+  cliUrl: string,
+  recoveryCode: string,
+  deviceName?: string | null,
+): Promise<ServerAccountView> {
+  if (!isTauriRuntime()) {
+    throw new Error("服务器账户换绑需要在桌面应用中完成");
+  }
+
+  return invoke<ServerAccountView>("rebind_server_account", {
+    cliUrl,
+    recoveryCode,
+    deviceName: deviceName ?? null,
+  });
+}
+
+export async function refreshServerAccount(
+  cliUrl: string,
+): Promise<ServerAccountView> {
+  if (!isTauriRuntime()) {
+    throw new Error("服务器账户刷新需要在桌面应用中完成");
+  }
+
+  return invoke<ServerAccountView>("refresh_server_account", { cliUrl });
+}
+
+export async function renameServerAccount(
+  cliUrl: string,
+  playerName: string,
+): Promise<ServerAccountView> {
+  if (!isTauriRuntime()) {
+    throw new Error("服务器账户改名需要在桌面应用中完成");
+  }
+
+  return invoke<ServerAccountView>("rename_server_account", {
+    cliUrl,
+    playerName,
+  });
+}
+
+export async function uploadServerAccountSkin(
+  cliUrl: string,
+  path: string,
+  model: SkinModel,
+): Promise<ServerAccountView> {
+  if (!isTauriRuntime()) {
+    throw new Error("皮肤上传需要在桌面应用中完成");
+  }
+
+  return invoke<ServerAccountView>("upload_server_account_skin", {
+    cliUrl,
+    path,
+    model,
+  });
+}
+
+export async function deleteServerAccountSkin(
+  cliUrl: string,
+): Promise<ServerAccountView> {
+  if (!isTauriRuntime()) {
+    throw new Error("皮肤管理需要在桌面应用中完成");
+  }
+
+  return invoke<ServerAccountView>("delete_server_account_skin", { cliUrl });
+}
+
+export async function deleteServerAccount(cliUrl: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+
+  await invoke("delete_server_account", { cliUrl });
+}
+
+export async function setActiveServerAccount(cliUrl: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+
+  await invoke("set_active_server_account", { cliUrl });
+}
+
+export async function getServerAccountSkin(
+  cliUrl: string,
+): Promise<Uint8Array> {
+  if (!isTauriRuntime()) {
+    throw new Error("皮肤预览需要在桌面应用中加载");
+  }
+
+  const bytes = await invoke<number[]>("get_server_account_skin", { cliUrl });
+  return Uint8Array.from(bytes);
 }
 
 export async function getInstances(): Promise<InstanceList> {
@@ -432,6 +645,21 @@ export async function choosePackFile(): Promise<string | null> {
         extensions: ["mrpack", "zip"],
       },
     ],
+  });
+
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function chooseSkinFile(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("皮肤选择需要在桌面应用中使用");
+  }
+
+  const selected = await open({
+    title: "选择 Minecraft 皮肤",
+    multiple: false,
+    directory: false,
+    filters: [{ name: "Minecraft 皮肤 (.png)", extensions: ["png"] }],
   });
 
   return typeof selected === "string" ? selected : null;

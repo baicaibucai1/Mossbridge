@@ -7,18 +7,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_SERVER_ADDRESS: &str = "mcp16.rhymc.com:1083";
+pub const DEFAULT_SERVER_ADDRESS: &str = "play.example.com:25565";
 
 const STORE_VERSION: u32 = 1;
 const DEFAULT_INSTANCE_ID: &str = "default";
 const MAX_INSTANCE_NAME_CHARS: usize = 40;
 const MAX_INSTANCES: usize = 32;
 
+fn default_auto_join() -> bool {
+    true
+}
+
 fn default_instance(default_server: &str) -> InstanceRecord {
     InstanceRecord {
         id: DEFAULT_INSTANCE_ID.to_string(),
         name: "好友服务器".to_string(),
         server: default_server.to_string(),
+        auto_join: true,
         minecraft_version: Some("1.21.1".to_string()),
         loader: Some(LoaderRef {
             kind: LoaderKind::NeoForge,
@@ -33,6 +38,8 @@ struct InstanceRecord {
     id: String,
     name: String,
     server: String,
+    #[serde(default = "default_auto_join")]
+    auto_join: bool,
     #[serde(default)]
     minecraft_version: Option<String>,
     #[serde(default)]
@@ -52,6 +59,7 @@ pub struct ActiveInstance {
     pub id: String,
     pub name: String,
     pub server: String,
+    pub auto_join: bool,
     pub game_root: PathBuf,
     pub minecraft_version: Option<String>,
     pub loader: Option<LoaderRef>,
@@ -63,6 +71,7 @@ pub struct InstanceView {
     pub id: String,
     pub name: String,
     pub server: String,
+    pub auto_join: bool,
     pub game_root: String,
     pub minecraft_version: Option<String>,
     pub loader: Option<LoaderRef>,
@@ -82,6 +91,8 @@ pub struct InstanceList {
 pub struct CreateInstanceRequest {
     pub name: String,
     pub server: String,
+    #[serde(default = "default_auto_join")]
+    pub auto_join: bool,
     #[serde(default)]
     pub minecraft_version: Option<String>,
     #[serde(default)]
@@ -161,6 +172,7 @@ impl InstanceManager {
             id: record.id.clone(),
             name: record.name.clone(),
             server: record.server.clone(),
+            auto_join: record.auto_join,
             game_root: self.game_root_for(&record.id),
             minecraft_version: record.minecraft_version.clone(),
             loader: record.loader.clone(),
@@ -209,6 +221,7 @@ impl InstanceManager {
             id: id.clone(),
             name,
             server,
+            auto_join: request.auto_join,
             minecraft_version,
             loader,
         };
@@ -263,6 +276,20 @@ impl InstanceManager {
         record.server = server;
         self.persist()?;
         self.active_view()
+    }
+
+    pub fn update_auto_join_for(&mut self, id: &str, auto_join: bool) -> Result<()> {
+        let record = self
+            .store
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == id)
+            .context("instance is missing")?;
+        if record.auto_join != auto_join {
+            record.auto_join = auto_join;
+            self.persist()?;
+        }
+        Ok(())
     }
 
     pub fn remove(&mut self, id: &str, fallback_active: &str) -> Result<()> {
@@ -391,6 +418,7 @@ impl InstanceManager {
             id: instance.id.clone(),
             name: instance.name.clone(),
             server: instance.server.clone(),
+            auto_join: instance.auto_join,
             game_root: self
                 .game_root_for(&instance.id)
                 .to_string_lossy()
@@ -587,6 +615,7 @@ mod tests {
         CreateInstanceRequest {
             name: name.to_string(),
             server: server.to_string(),
+            auto_join: true,
             minecraft_version: None,
             loader: None,
         }
@@ -654,6 +683,7 @@ mod tests {
             .create(&CreateInstanceRequest {
                 name: "NeoForge 服务器".to_string(),
                 server: "play.example.com:25566".to_string(),
+                auto_join: false,
                 minecraft_version: Some("1.21.1".to_string()),
                 loader: Some(LoaderRef {
                     kind: LoaderKind::NeoForge,
@@ -662,6 +692,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(created.minecraft_version.as_deref(), Some("1.21.1"));
+        assert!(!created.auto_join);
         assert_eq!(
             created
                 .loader
@@ -680,13 +711,49 @@ mod tests {
                 }),
             )
             .unwrap();
+        manager.update_auto_join_for(&created.id, true).unwrap();
 
         let reloaded = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
         let active = reloaded.active().unwrap();
         assert_eq!(active.minecraft_version.as_deref(), Some("1.21.1"));
+        assert!(active.auto_join);
         assert_eq!(
             active.loader.as_ref().map(|loader| loader.version.as_str()),
             Some("21.1.300")
+        );
+    }
+
+    #[test]
+    fn updates_auto_join_for_the_requested_instance() {
+        let temporary = TemporaryDirectory::new("auto-join-target");
+        let install_root = temporary.install_root();
+        let mut manager =
+            InstanceManager::load(install_root.clone(), DEFAULT_SERVER_ADDRESS).unwrap();
+        let first = manager
+            .create(&request("第一个服务器", "play.example.com:25566"))
+            .unwrap();
+        let second = manager
+            .create(&request("第二个服务器", "play.example.com:25567"))
+            .unwrap();
+
+        manager.switch(&first.id).unwrap();
+        manager.update_auto_join_for(&second.id, false).unwrap();
+
+        let reloaded = InstanceManager::load(install_root, DEFAULT_SERVER_ADDRESS).unwrap();
+        let instances = reloaded.list().instances;
+        assert!(
+            instances
+                .iter()
+                .find(|item| item.id == first.id)
+                .unwrap()
+                .auto_join
+        );
+        assert!(
+            !instances
+                .iter()
+                .find(|item| item.id == second.id)
+                .unwrap()
+                .auto_join
         );
     }
 }

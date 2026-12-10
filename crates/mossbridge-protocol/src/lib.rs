@@ -17,6 +17,16 @@ pub const MAX_PACK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const PACK_METADATA_SCHEMA_VERSION: u32 = 1;
 pub const PACK_METADATA_PATH: &str = ".mossbridge/server.json";
 pub const MAX_PACK_METADATA_BYTES: u64 = 64 * 1024;
+pub const ACCOUNT_API_SCHEMA_VERSION: u32 = 1;
+pub const RECOVERY_CODE_LENGTH: usize = 6;
+pub const MAX_SKIN_BYTES: u64 = 256 * 1024;
+pub const RECOVERY_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+pub const DEVICE_PROOF_HEX_LENGTH: usize = 32;
+const DEVICE_PROOF_DOMAIN: &[u8] = b"mossbridge-device-proof-v1\0";
+
+fn default_auto_join() -> bool {
+    true
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +79,8 @@ pub struct ServerManifest {
     #[serde(default)]
     pub server: Option<String>,
     #[serde(default)]
+    pub auto_join: Option<bool>,
+    #[serde(default)]
     pub generated_at: Option<String>,
     #[serde(default)]
     pub file_count: Option<usize>,
@@ -105,6 +117,220 @@ pub struct PackServerMetadata {
     pub server: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default = "default_auto_join")]
+    pub auto_join: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountMode {
+    #[default]
+    Offline,
+    Managed,
+    Mixed,
+}
+
+impl AccountMode {
+    pub fn allows_offline_players(self) -> bool {
+        matches!(self, Self::Offline | Self::Mixed)
+    }
+
+    pub fn requires_managed_account(self) -> bool {
+        self == Self::Managed
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkinModel {
+    #[default]
+    Classic,
+    Slim,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSkin {
+    pub hash: String,
+    pub model: SkinModel,
+    pub url: String,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerAccountIdentity {
+    pub account_id: String,
+    pub player_name: String,
+    pub player_uuid: String,
+    #[serde(default)]
+    pub skin: Option<AccountSkin>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountServerConfig {
+    pub schema_version: u32,
+    pub mode: AccountMode,
+    #[serde(default)]
+    pub server: Option<String>,
+    pub enrollment_requires_key: bool,
+    pub skin_max_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollAccountRequest {
+    pub player_name: String,
+    pub device_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollAccountResponse {
+    pub account: ServerAccountIdentity,
+    pub recovery_code: String,
+    pub device_token: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebindAccountRequest {
+    pub recovery_code: String,
+    pub device_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebindAccountResponse {
+    pub account: ServerAccountIdentity,
+    pub device_token: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameAccountRequest {
+    pub player_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifySessionRequest {
+    #[serde(default)]
+    pub device_token: String,
+    #[serde(default)]
+    pub device_proof: Option<String>,
+    #[serde(default)]
+    pub player_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifySessionResponse {
+    pub allowed: bool,
+    pub mode: AccountMode,
+    #[serde(default)]
+    pub account: Option<ServerAccountIdentity>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+pub fn validate_player_name(value: &str) -> Result<()> {
+    let value = value.trim();
+    if !(3..=16).contains(&value.len())
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        bail!("player name must be 3-16 ASCII letters, digits, or underscores");
+    }
+    Ok(())
+}
+
+pub fn validate_device_name(value: &str) -> Result<()> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > 80 {
+        bail!("device name must be 1-80 characters");
+    }
+    if value.chars().any(char::is_control) {
+        bail!("device name contains control characters");
+    }
+    Ok(())
+}
+
+pub fn normalize_recovery_code(value: &str) -> Result<String> {
+    let normalized = value
+        .chars()
+        .filter(|character| !character.is_whitespace() && *character != '-')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if normalized.len() != RECOVERY_CODE_LENGTH
+        || !normalized.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        bail!("recovery code must contain {RECOVERY_CODE_LENGTH} letters or digits");
+    }
+    Ok(normalized)
+}
+
+pub fn validate_device_token(value: &str) -> Result<()> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("device token must be a 64-character hexadecimal value");
+    }
+    Ok(())
+}
+
+pub fn device_proof_from_token(value: &str) -> Result<String> {
+    validate_device_token(value)?;
+    let mut hasher = Sha256::new();
+    hasher.update(DEVICE_PROOF_DOMAIN);
+    hasher.update(value.trim().to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = hex::encode(bytes);
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+pub fn normalize_device_proof(value: &str) -> Result<String> {
+    let normalized = value
+        .chars()
+        .filter(|character| *character != '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if normalized.len() != DEVICE_PROOF_HEX_LENGTH
+        || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || normalized.as_bytes()[12] != b'8'
+        || !matches!(normalized.as_bytes()[16], b'8' | b'9' | b'a' | b'b')
+    {
+        bail!("device proof must be a version-8 UUID");
+    }
+    Ok(normalized)
+}
+
+pub fn validate_skin_hash(value: &str) -> Result<()> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("skin hash must be a 64-character hexadecimal value");
+    }
+    Ok(())
+}
+
+pub fn validate_skin_model(value: &str) -> Result<SkinModel> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "classic" => Ok(SkinModel::Classic),
+        "slim" => Ok(SkinModel::Slim),
+        _ => bail!("unsupported skin model {value:?}"),
+    }
 }
 
 pub fn validate_pack_server_metadata(metadata: &PackServerMetadata) -> Result<()> {
@@ -395,6 +621,7 @@ pub fn compute_revision(
     minecraft: &str,
     loader: Option<&LoaderRef>,
     server: &str,
+    auto_join: Option<bool>,
     files: &[ServerFile],
 ) -> Result<String> {
     let revision_input = serde_json::json!({
@@ -403,6 +630,7 @@ pub fn compute_revision(
         "minecraft": minecraft,
         "loader": loader,
         "server": server,
+        "autoJoin": auto_join,
         "files": files,
     });
     let bytes = serde_json::to_vec(&revision_input).context("serialize manifest revision")?;

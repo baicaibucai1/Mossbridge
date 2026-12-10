@@ -132,6 +132,7 @@ pub async fn install_pack_instance(
     let created = match state.create_instance(&CreateInstanceRequest {
         name: name.to_string(),
         server: server.clone(),
+        auto_join: descriptor.auto_join,
         minecraft_version: descriptor.game_version.clone(),
         loader: descriptor.loader.clone(),
     }) {

@@ -1,0 +1,410 @@
+use crate::AppState;
+use launcher_core::{
+    ServerAccountRecord, download_account_skin, enroll_account, fetch_account_config,
+    fetch_current_account, load_server_account_token, load_server_cli_access_key,
+    normalize_cli_url, parse_skin_model, rebind_account, rename_account, save_server_account_token,
+    save_server_cli_access_key, upload_account_skin, validate_skin_bytes,
+};
+use mossbridge_protocol::{
+    AccountMode, AccountServerConfig, ServerAccountIdentity, validate_device_name,
+    validate_player_name,
+};
+use serde::Serialize;
+use std::fs;
+use std::path::PathBuf;
+use tauri::State;
+
+const MAX_SKIN_FILE_BYTES: u64 = mossbridge_protocol::MAX_SKIN_BYTES;
+const DEFAULT_DEVICE_NAME: &str = "Mossbridge Windows";
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerAccountView {
+    cli_url: String,
+    server: Option<String>,
+    mode: AccountMode,
+    account: ServerAccountIdentity,
+    device_name: String,
+    last_used_at: u64,
+    active: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerAccountList {
+    active_cli_url: Option<String>,
+    accounts: Vec<ServerAccountView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerAccountConnection {
+    config: AccountServerConfig,
+    access_key_configured: bool,
+    existing_account: Option<ServerAccountView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollServerAccountView {
+    account: ServerAccountView,
+    recovery_code: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LaunchServerAccount {
+    pub cli_url: String,
+    pub device_token: String,
+    pub account: ServerAccountIdentity,
+}
+
+#[tauri::command]
+pub fn list_server_accounts(state: State<'_, AppState>) -> Result<ServerAccountList, String> {
+    let store = state
+        .server_accounts
+        .read()
+        .map_err(|_| "服务器账户状态锁已损坏".to_string())?;
+    let active = store.active_cli_url().map(str::to_string);
+    Ok(ServerAccountList {
+        active_cli_url: active.clone(),
+        accounts: store
+            .accounts()
+            .iter()
+            .map(|record| view(record, active.as_deref() == Some(record.cli_url.as_str())))
+            .collect(),
+    })
+}
+
+#[tauri::command]
+pub async fn connect_server_account(
+    state: State<'_, AppState>,
+    cli_url: String,
+    access_key: Option<String>,
+) -> Result<ServerAccountConnection, String> {
+    let (cli_url, config, access_key_configured) = tauri::async_runtime::spawn_blocking(
+        move || -> anyhow::Result<(String, AccountServerConfig, bool)> {
+            let cli_url =
+                normalize_cli_url(&cli_url).map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            if let Some(access_key) = access_key {
+                save_server_cli_access_key(&cli_url, &access_key)
+                    .map_err(|error| anyhow::anyhow!("保存服务器 CLI 访问密钥失败: {error:#}"))?;
+            }
+            let config = fetch_account_config(&cli_url)?;
+            let access_key_configured = load_server_cli_access_key(&cli_url)
+                .map_err(|error| anyhow::anyhow!("读取服务器 CLI 访问密钥失败: {error:#}"))?
+                .is_some();
+            Ok((cli_url, config, access_key_configured))
+        },
+    )
+    .await
+    .map_err(|error| format!("服务器账户连接任务失败: {error}"))?
+    .map_err(|error: anyhow::Error| format!("{error:#}"))?;
+
+    let existing = {
+        let store = state
+            .server_accounts
+            .read()
+            .map_err(|_| "服务器账户状态锁已损坏".to_string())?;
+        store
+            .find(&cli_url)
+            .map(|record| view(record, store.active_cli_url() == Some(cli_url.as_str())))
+    };
+    Ok(ServerAccountConnection {
+        config,
+        access_key_configured,
+        existing_account: existing,
+    })
+}
+
+#[tauri::command]
+pub async fn enroll_server_account(
+    state: State<'_, AppState>,
+    cli_url: String,
+    player_name: String,
+    device_name: Option<String>,
+) -> Result<EnrollServerAccountView, String> {
+    let state = state.inner().clone();
+    let device_name = device_name
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_string());
+    validate_device_name(&device_name).map_err(|error| format!("{error:#}"))?;
+    validate_player_name(&player_name).map_err(|error| format!("{error:#}"))?;
+    let cli_url = normalize_cli_url(&cli_url).map_err(|error| format!("{error:#}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = fetch_account_config(&cli_url)?;
+        let access_key = load_server_cli_access_key(&cli_url)
+            .map_err(|error| anyhow::anyhow!("读取服务器 CLI 访问密钥失败: {error:#}"))?;
+        if config.enrollment_requires_key && access_key.is_none() {
+            anyhow::bail!("服务器要求先填写并保存 CLI 访问密钥");
+        }
+        let enrolled = enroll_account(&cli_url, access_key.as_deref(), &player_name, &device_name)?;
+        save_server_account_token(&cli_url, &enrolled.device_token)
+            .map_err(|error| anyhow::anyhow!("保存设备令牌失败: {error:#}"))?;
+        let recovery_code = enrolled.recovery_code;
+        let record = ServerAccountRecord {
+            cli_url: cli_url.clone(),
+            server: config.server,
+            mode: config.mode,
+            identity: enrolled.account,
+            device_name,
+            last_used_at: 0,
+        };
+        {
+            let mut store = state
+                .server_accounts
+                .write()
+                .map_err(|_| anyhow::anyhow!("服务器账户状态锁已损坏"))?;
+            store.upsert(record.clone())?;
+        }
+        Ok::<_, anyhow::Error>((record, recovery_code))
+    })
+    .await
+    .map_err(|error| format!("服务器账户登记任务失败: {error}"))?
+    .map(|(record, recovery_code)| EnrollServerAccountView {
+        account: view(&record, true),
+        recovery_code,
+    })
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn rebind_server_account(
+    state: State<'_, AppState>,
+    cli_url: String,
+    recovery_code: String,
+    device_name: Option<String>,
+) -> Result<ServerAccountView, String> {
+    let state = state.inner().clone();
+    let device_name = device_name
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_string());
+    let cli_url = normalize_cli_url(&cli_url).map_err(|error| format!("{error:#}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = fetch_account_config(&cli_url)?;
+        let rebound = rebind_account(&cli_url, &recovery_code, &device_name)?;
+        save_server_account_token(&cli_url, &rebound.device_token)
+            .map_err(|error| anyhow::anyhow!("保存设备令牌失败: {error:#}"))?;
+        let record = ServerAccountRecord {
+            cli_url: cli_url.clone(),
+            server: config.server,
+            mode: config.mode,
+            identity: rebound.account,
+            device_name,
+            last_used_at: 0,
+        };
+        {
+            let mut store = state
+                .server_accounts
+                .write()
+                .map_err(|_| anyhow::anyhow!("服务器账户状态锁已损坏"))?;
+            store.upsert(record.clone())?;
+        }
+        Ok::<_, anyhow::Error>(record)
+    })
+    .await
+    .map_err(|error| format!("服务器账户换绑任务失败: {error}"))?
+    .map(|record| view(&record, true))
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn refresh_server_account(
+    state: State<'_, AppState>,
+    cli_url: String,
+) -> Result<ServerAccountView, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let account = fetch_identity(&cli_url)?;
+        update_identity(&state, &cli_url, account)
+    })
+    .await
+    .map_err(|error| format!("服务器账户刷新任务失败: {error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn rename_server_account(
+    state: State<'_, AppState>,
+    cli_url: String,
+    player_name: String,
+) -> Result<ServerAccountView, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let token = require_token(&cli_url)?;
+        let identity = rename_account(&cli_url, &token, &player_name)?;
+        update_identity(&state, &cli_url, identity)
+    })
+    .await
+    .map_err(|error| format!("修改服务器账户游戏名任务失败: {error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn upload_server_account_skin(
+    state: State<'_, AppState>,
+    cli_url: String,
+    path: String,
+    model: String,
+) -> Result<ServerAccountView, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = PathBuf::from(path);
+        let metadata = fs::metadata(&path)
+            .map_err(|error| anyhow::anyhow!("读取皮肤文件 {} 失败: {error}", path.display()))?;
+        if metadata.len() == 0 || metadata.len() > MAX_SKIN_FILE_BYTES {
+            anyhow::bail!("皮肤文件必须小于 256 KiB");
+        }
+        let bytes = fs::read(&path)
+            .map_err(|error| anyhow::anyhow!("读取皮肤文件 {} 失败: {error}", path.display()))?;
+        validate_skin_bytes(&bytes)?;
+        let model = parse_skin_model(&model)?;
+        let token = require_token(&cli_url)?;
+        let identity = upload_account_skin(&cli_url, &token, model, &bytes)?;
+        update_identity(&state, &cli_url, identity)
+    })
+    .await
+    .map_err(|error| format!("上传服务器账户皮肤任务失败: {error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn delete_server_account_skin(
+    state: State<'_, AppState>,
+    cli_url: String,
+) -> Result<ServerAccountView, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let token = require_token(&cli_url)?;
+        let identity = launcher_core::delete_account_skin(&cli_url, &token)?;
+        update_identity(&state, &cli_url, identity)
+    })
+    .await
+    .map_err(|error| format!("删除服务器账户皮肤任务失败: {error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub fn delete_server_account(state: State<'_, AppState>, cli_url: String) -> Result<(), String> {
+    let cli_url = normalize_cli_url(&cli_url).map_err(|error| format!("{error:#}"))?;
+    launcher_core::clear_server_account_token(&cli_url)
+        .map_err(|error| format!("删除设备令牌失败: {error:#}"))?;
+    launcher_core::clear_server_cli_access_key(&cli_url)
+        .map_err(|error| format!("删除 CLI 访问密钥失败: {error:#}"))?;
+    state
+        .server_accounts
+        .write()
+        .map_err(|_| "服务器账户状态锁已损坏".to_string())?
+        .remove(&cli_url)
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub fn set_active_server_account(
+    state: State<'_, AppState>,
+    cli_url: String,
+) -> Result<(), String> {
+    let cli_url = normalize_cli_url(&cli_url).map_err(|error| format!("{error:#}"))?;
+    state
+        .server_accounts
+        .write()
+        .map_err(|_| "服务器账户状态锁已损坏".to_string())?
+        .set_active(&cli_url)
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn get_server_account_skin(
+    state: State<'_, AppState>,
+    cli_url: String,
+) -> Result<Vec<u8>, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cli_url = normalize_cli_url(&cli_url)?;
+        let skin = {
+            let store = state
+                .server_accounts
+                .read()
+                .map_err(|_| anyhow::anyhow!("服务器账户状态锁已损坏"))?;
+            store
+                .find(&cli_url)
+                .and_then(|record| record.identity.skin.clone())
+                .ok_or_else(|| anyhow::anyhow!("当前服务器账户没有设置皮肤"))?
+        };
+        download_account_skin(&cli_url, &skin)
+    })
+    .await
+    .map_err(|error| format!("下载服务器账户皮肤任务失败: {error}"))?
+    .map_err(|error| format!("{error:#}"))
+}
+
+pub(crate) fn resolve_launch_account(
+    state: &AppState,
+    server: &str,
+) -> anyhow::Result<Option<LaunchServerAccount>> {
+    let record = {
+        let store = state
+            .server_accounts
+            .read()
+            .map_err(|_| anyhow::anyhow!("服务器账户状态锁已损坏"))?;
+        store.account_for_server(server).cloned()
+    };
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let token = load_server_account_token(&record.cli_url)?
+        .ok_or_else(|| anyhow::anyhow!("服务器账户缺少设备令牌，请重新换绑"))?;
+    Ok(Some(LaunchServerAccount {
+        cli_url: record.cli_url,
+        device_token: token,
+        account: record.identity,
+    }))
+}
+
+fn require_token(cli_url: &str) -> anyhow::Result<String> {
+    let cli_url = normalize_cli_url(cli_url)?;
+    load_server_account_token(&cli_url)?
+        .ok_or_else(|| anyhow::anyhow!("服务器账户缺少设备令牌，请重新换绑"))
+}
+
+fn fetch_identity(cli_url: &str) -> anyhow::Result<ServerAccountIdentity> {
+    let cli_url = normalize_cli_url(cli_url)?;
+    let token = require_token(&cli_url)?;
+    fetch_current_account(&cli_url, &token)
+}
+
+fn update_identity(
+    state: &AppState,
+    cli_url: &str,
+    identity: ServerAccountIdentity,
+) -> anyhow::Result<ServerAccountView> {
+    let cli_url = normalize_cli_url(cli_url)?;
+    let (record, active) = {
+        let mut store = state
+            .server_accounts
+            .write()
+            .map_err(|_| anyhow::anyhow!("服务器账户状态锁已损坏"))?;
+        store.update_identity(&cli_url, identity)?;
+        let record = store
+            .find(&cli_url)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("服务器账户不存在"))?;
+        let active = store.active_cli_url() == Some(cli_url.as_str());
+        (record, active)
+    };
+    Ok(view(&record, active))
+}
+
+fn view(record: &ServerAccountRecord, active: bool) -> ServerAccountView {
+    ServerAccountView {
+        cli_url: record.cli_url.clone(),
+        server: record.server.clone(),
+        mode: record.mode,
+        account: record.identity.clone(),
+        device_name: record.device_name.clone(),
+        last_used_at: record.last_used_at,
+        active,
+    }
+}

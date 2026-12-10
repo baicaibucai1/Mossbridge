@@ -1,5 +1,6 @@
 use crate::http;
 use crate::paths::GamePaths;
+use crate::process::hide_console_window;
 use crate::transaction::FileTransaction;
 use crate::version::{InstalledVersion, install_version, prepare_local_version};
 use anyhow::{Context, Result, bail};
@@ -793,15 +794,6 @@ fn unix_nanos() -> u128 {
         .map(|duration| duration.as_nanos())
         .unwrap_or_default()
 }
-
-#[cfg(windows)]
-fn hide_console_window(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(0x0800_0000);
-}
-
-#[cfg(not(windows))]
-fn hide_console_window(_command: &mut Command) {}
 
 #[cfg(test)]
 mod tests {

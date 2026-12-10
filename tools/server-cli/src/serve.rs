@@ -1,14 +1,19 @@
+use crate::accounts::{AccountError, Accounts};
 use crate::args::ServeOptions;
 use anyhow::{Context, Result};
 use mossbridge_protocol::{
-    MAX_PACK_BYTES, MAX_PACK_CATALOG_ENTRIES, PACK_CATALOG_SCHEMA_VERSION, PackCatalog,
-    PackCatalogEntry, ServerManifest, validate_pack_catalog,
+    AccountMode, EnrollAccountRequest, MAX_PACK_BYTES, MAX_PACK_CATALOG_ENTRIES, MAX_SKIN_BYTES,
+    PACK_CATALOG_SCHEMA_VERSION, PackCatalog, PackCatalogEntry, RebindAccountRequest,
+    RenameAccountRequest, ServerManifest, VerifySessionRequest, validate_pack_catalog,
+    validate_skin_model,
 };
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,20 +21,23 @@ use std::thread;
 use std::time::Duration;
 
 const MANIFEST_NAME: &str = "manifest.json";
-const MAX_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_JSON_BYTES: usize = 64 * 1024;
+const MAX_SKIN_BODY_BYTES: usize = MAX_SKIN_BYTES as usize;
 const MAX_TARGET_BYTES: usize = 4 * 1024;
 const SERVER_VERSION: &str = "MossbridgeUpdate/0.2";
 const PACK_CATALOG_PATH: &str = "/v1/packs";
 const MAX_CONNECTIONS: usize = 64;
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct ServeState {
     root: PathBuf,
     catalog: Arc<PackCatalog>,
     pack_paths: Arc<HashMap<String, PathBuf>>,
     pack_root: Option<PathBuf>,
     access_key: Option<Arc<str>>,
+    accounts: Arc<Accounts>,
 }
 
 pub fn serve(options: &ServeOptions) -> Result<()> {
@@ -51,6 +59,8 @@ pub fn serve(options: &ServeOptions) -> Result<()> {
         options.packs_dir.as_deref(),
         options.access_key.clone(),
         manifest.server.clone(),
+        &options.accounts_dir,
+        options.account_mode,
     )?;
     println!(
         "serving {} {} on http://{address}",
@@ -67,6 +77,12 @@ pub fn serve(options: &ServeOptions) -> Result<()> {
             "disabled"
         }
     );
+    println!(
+        "accounts: {} ({} mode, {} registered)",
+        state.accounts.dir().display(),
+        account_mode_name(state.accounts.config().mode),
+        state.accounts.account_count()
+    );
 
     let stop = Arc::new(AtomicBool::new(false));
     serve_listener(listener, state, stop)
@@ -77,6 +93,8 @@ fn load_state(
     packs_dir: Option<&Path>,
     access_key: Option<String>,
     server: Option<String>,
+    accounts_dir: &Path,
+    account_mode: AccountMode,
 ) -> Result<ServeState> {
     let root = fs::canonicalize(&root)
         .with_context(|| format!("resolve publish directory {}", root.display()))?;
@@ -94,12 +112,21 @@ fn load_state(
         );
     }
     let (catalog, pack_paths) = build_pack_catalog(packs_dir.as_deref(), server)?;
+    let accounts = Accounts::open(
+        accounts_dir,
+        Some(&root),
+        account_mode,
+        catalog.server.clone(),
+        access_key.is_some(),
+    )
+    .context("initialize server accounts")?;
     Ok(ServeState {
         root,
         catalog: Arc::new(catalog),
         pack_paths: Arc::new(pack_paths),
         pack_root: packs_dir,
         access_key: access_key.map(Arc::from),
+        accounts: Arc::new(accounts),
     })
 }
 
@@ -146,6 +173,24 @@ impl Drop for ConnectionGuard {
     }
 }
 
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: Option<String>,
+    header: String,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn include_body(&self) -> bool {
+        self.method != "HEAD"
+    }
+
+    fn is_read(&self) -> bool {
+        matches!(self.method.as_str(), "GET" | "HEAD")
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, state: &ServeState) -> Result<()> {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -154,110 +199,370 @@ fn handle_connection(mut stream: TcpStream, state: &ServeState) -> Result<()> {
         .set_write_timeout(Some(Duration::from_secs(60)))
         .context("set response timeout")?;
 
-    let mut request = Vec::new();
-    let mut buffer = [0_u8; 1024];
-    loop {
-        let read = stream.read(&mut buffer).context("read request")?;
-        if read == 0 {
-            break;
-        }
-        request.extend_from_slice(&buffer[..read]);
-        if request.len() > MAX_REQUEST_BYTES {
-            send_error(&mut stream, 431, "request headers too large", false)?;
-            return Ok(());
-        }
-        if request.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
-        }
-    }
-
-    let header_end = request.windows(4).position(|window| window == b"\r\n\r\n");
-    let Some(header_end) = header_end else {
-        send_error(&mut stream, 400, "invalid HTTP request", false)?;
+    let Some(request) = read_request(&mut stream)? else {
         return Ok(());
     };
-    let header = String::from_utf8_lossy(&request[..header_end]);
+    handle_request(&mut stream, state, request)
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        if let Some(position) = find_header_end(&buffer) {
+            break position;
+        }
+        if buffer.len() > MAX_HEADER_BYTES {
+            send_error(stream, 431, "request headers too large", true)?;
+            return Ok(None);
+        }
+        let read = stream.read(&mut chunk).context("read request")?;
+        if read == 0 {
+            if buffer.is_empty() {
+                return Ok(None);
+            }
+            send_error(stream, 400, "invalid HTTP request", true)?;
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    if header_end > MAX_HEADER_BYTES {
+        send_error(stream, 431, "request headers too large", true)?;
+        return Ok(None);
+    }
+
+    let header = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
     let Some(request_line) = header.lines().next() else {
-        send_error(&mut stream, 400, "missing request line", false)?;
-        return Ok(());
+        send_error(stream, 400, "missing request line", true)?;
+        return Ok(None);
     };
     let mut parts = request_line.split_whitespace();
     let Some(method) = parts.next() else {
-        send_error(&mut stream, 400, "missing request method", false)?;
-        return Ok(());
+        send_error(stream, 400, "missing request method", true)?;
+        return Ok(None);
     };
     let Some(target) = parts.next() else {
-        send_error(&mut stream, 400, "missing request target", false)?;
-        return Ok(());
+        send_error(stream, 400, "missing request target", true)?;
+        return Ok(None);
     };
-    let include_body = method == "GET";
-    if method != "GET" && method != "HEAD" {
-        send_error(&mut stream, 405, "method not allowed", false)?;
-        return Ok(());
+    let Some(version) = parts.next() else {
+        send_error(stream, 400, "missing HTTP version", true)?;
+        return Ok(None);
+    };
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        send_error(stream, 400, "invalid HTTP request line", true)?;
+        return Ok(None);
     }
-    if parts.next().is_none() || !target.starts_with('/') || target.len() > MAX_TARGET_BYTES {
-        send_error(&mut stream, 400, "invalid request target", include_body)?;
-        return Ok(());
+    if !matches!(method, "GET" | "HEAD" | "POST" | "PATCH" | "PUT" | "DELETE") {
+        send_error(stream, 405, "method not allowed", method != "HEAD")?;
+        return Ok(None);
+    }
+    if !target.starts_with('/') || target.len() > MAX_TARGET_BYTES {
+        send_error(stream, 400, "invalid request target", method != "HEAD")?;
+        return Ok(None);
     }
 
-    let raw_path = target.split('?').next().unwrap_or(target);
-    let Some(path) = percent_decode(raw_path) else {
-        send_error(&mut stream, 400, "invalid request path", include_body)?;
-        return Ok(());
+    let mut declared_length = None;
+    let mut transfer_encoding = false;
+    for line in header.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let Ok(length) = value.parse::<u64>() else {
+                send_error(stream, 400, "invalid Content-Length", method != "HEAD")?;
+                return Ok(None);
+            };
+            if let Some(previous) = declared_length
+                && previous != length
+            {
+                send_error(
+                    stream,
+                    400,
+                    "conflicting Content-Length headers",
+                    method != "HEAD",
+                )?;
+                return Ok(None);
+            }
+            declared_length = Some(length);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") && !value.is_empty() {
+            transfer_encoding = true;
+        }
+    }
+    if transfer_encoding {
+        send_error(
+            stream,
+            400,
+            "Transfer-Encoding is not supported",
+            method != "HEAD",
+        )?;
+        return Ok(None);
+    }
+
+    let (raw_path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query.to_string())),
+        None => (target, None),
     };
+    let Some(path) = percent_decode(raw_path) else {
+        send_error(stream, 400, "invalid request path", method != "HEAD")?;
+        return Ok(None);
+    };
+
+    let body_limit = if method == "PUT" && path == "/v1/accounts/me/skin" {
+        MAX_SKIN_BODY_BYTES
+    } else {
+        MAX_JSON_BYTES
+    };
+    let length = declared_length.unwrap_or(0);
+    if matches!(method, "POST" | "PATCH" | "PUT") && declared_length.is_none() {
+        send_error(stream, 411, "Content-Length is required", true)?;
+        return Ok(None);
+    }
+    if matches!(method, "GET" | "HEAD") && length != 0 {
+        send_error(stream, 400, "request body not allowed", method != "HEAD")?;
+        return Ok(None);
+    }
+    if length > body_limit as u64 {
+        send_error(stream, 413, "request body too large", method != "HEAD")?;
+        return Ok(None);
+    }
+    let length = usize::try_from(length).context("request body size overflow")?;
+
+    let body_prefix = &buffer[header_end + 4..];
+    if body_prefix.len() > length {
+        send_error(
+            stream,
+            400,
+            "request body exceeds Content-Length",
+            method != "HEAD",
+        )?;
+        return Ok(None);
+    }
+    let mut body = body_prefix.to_vec();
+    while body.len() < length {
+        let read = stream.read(&mut chunk).context("read request body")?;
+        if read == 0 {
+            send_error(stream, 400, "incomplete request body", true)?;
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk[..read]);
+        if body.len() > length {
+            send_error(
+                stream,
+                400,
+                "request body exceeds Content-Length",
+                method != "HEAD",
+            )?;
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(HttpRequest {
+        method: method.to_string(),
+        path,
+        query,
+        header,
+        body,
+    }))
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn handle_request(stream: &mut TcpStream, state: &ServeState, request: HttpRequest) -> Result<()> {
+    let include_body = request.include_body();
+    let peer = stream
+        .peer_addr()
+        .map(|address| address.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let method = request.method.as_str();
+    let path = request.path.as_str();
+
     if path == "/healthz" {
-        send_response(
-            &mut stream,
+        if !request.is_read() {
+            return send_method_not_allowed(stream, include_body);
+        }
+        return send_response(
+            stream,
             200,
             "OK",
             "application/json; charset=utf-8",
             b"{\"ok\":true}\n",
             "no-store",
             include_body,
-        )?;
-        return Ok(());
+        );
+    }
+
+    if path == "/v1/accounts/config" {
+        if !request.is_read() {
+            return send_method_not_allowed(stream, include_body);
+        }
+        return send_json(
+            stream,
+            200,
+            &state.accounts.config(),
+            "no-store",
+            include_body,
+        );
+    }
+
+    if path == "/v1/accounts/enroll" {
+        if method != "POST" {
+            return send_method_not_allowed(stream, include_body);
+        }
+        if !is_authorized(&request.header, state.access_key.as_deref()) {
+            return send_unauthorized(stream, include_body);
+        }
+        let Some(enroll) = parse_json::<EnrollAccountRequest>(&request.body) else {
+            return send_error(stream, 400, "invalid JSON body", include_body);
+        };
+        return match state.accounts.enroll(&enroll) {
+            Ok(response) => send_json(stream, 200, &response, "no-store", include_body),
+            Err(error) => send_account_error(stream, error, include_body),
+        };
+    }
+
+    if path == "/v1/accounts/rebind" {
+        if method != "POST" {
+            return send_method_not_allowed(stream, include_body);
+        }
+        let Some(rebind) = parse_json::<RebindAccountRequest>(&request.body) else {
+            return send_error(stream, 400, "invalid JSON body", include_body);
+        };
+        return match state.accounts.rebind(peer, &rebind) {
+            Ok(response) => send_json(stream, 200, &response, "no-store", include_body),
+            Err(error) => send_account_error(stream, error, include_body),
+        };
+    }
+
+    if path == "/v1/accounts/me" {
+        if !request.is_read() && method != "PATCH" {
+            return send_method_not_allowed(stream, include_body);
+        }
+        let Some(token) = bearer_token(&request.header) else {
+            return send_unauthorized(stream, include_body);
+        };
+        if method == "PATCH" {
+            let Some(rename) = parse_json::<RenameAccountRequest>(&request.body) else {
+                return send_error(stream, 400, "invalid JSON body", include_body);
+            };
+            return match state.accounts.rename(token, &rename.player_name) {
+                Ok(identity) => send_json(stream, 200, &identity, "no-store", include_body),
+                Err(error) => send_account_error(stream, error, include_body),
+            };
+        }
+        return match state.accounts.me(token) {
+            Ok(identity) => send_json(stream, 200, &identity, "no-store", include_body),
+            Err(error) => send_account_error(stream, error, include_body),
+        };
+    }
+
+    if path == "/v1/accounts/me/skin" {
+        if method != "PUT" && method != "DELETE" {
+            return send_method_not_allowed(stream, include_body);
+        }
+        let Some(token) = bearer_token(&request.header) else {
+            return send_unauthorized(stream, include_body);
+        };
+        if method == "PUT" {
+            let model = query_param(request.query.as_deref(), "model").unwrap_or_default();
+            let model = match validate_skin_model(&model) {
+                Ok(model) => model,
+                Err(error) => return send_error(stream, 400, &error.to_string(), include_body),
+            };
+            return match state.accounts.update_skin(token, &request.body, model) {
+                Ok(identity) => send_json(stream, 200, &identity, "no-store", include_body),
+                Err(error) => send_account_error(stream, error, include_body),
+            };
+        }
+        return match state.accounts.delete_skin(token) {
+            Ok(identity) => send_json(stream, 200, &identity, "no-store", include_body),
+            Err(error) => send_account_error(stream, error, include_body),
+        };
+    }
+
+    if path == "/v1/session/verify" {
+        if method != "POST" {
+            return send_method_not_allowed(stream, include_body);
+        }
+        let Some(verify) = parse_json::<VerifySessionRequest>(&request.body) else {
+            return send_error(stream, 400, "invalid JSON body", include_body);
+        };
+        return send_json(
+            stream,
+            200,
+            &state.accounts.verify(&verify),
+            "no-store",
+            include_body,
+        );
+    }
+
+    if let Some(name) = path.strip_prefix("/v1/profiles/") {
+        if !request.is_read() {
+            return send_method_not_allowed(stream, include_body);
+        }
+        if name.is_empty() || name.contains('/') {
+            return send_error(stream, 404, "not found", include_body);
+        }
+        return match state.accounts.profile(name) {
+            Some(identity) => send_json(stream, 200, &identity, "no-store", include_body),
+            None => send_error(stream, 404, "not found", include_body),
+        };
+    }
+
+    if let Some(file_name) = path.strip_prefix("/v1/skins/") {
+        if !request.is_read() {
+            return send_method_not_allowed(stream, include_body);
+        }
+        let Some(hash) = file_name.strip_suffix(".png") else {
+            return send_error(stream, 404, "not found", include_body);
+        };
+        let Some(skin_path) = state.accounts.skin_path(hash) else {
+            return send_error(stream, 404, "not found", include_body);
+        };
+        return send_file(
+            stream,
+            &skin_path,
+            "image/png",
+            "public, max-age=31536000, immutable",
+            include_body,
+        );
     }
 
     if path == PACK_CATALOG_PATH {
-        if !is_authorized(&header, state.access_key.as_deref()) {
-            send_unauthorized(&mut stream, include_body)?;
-            return Ok(());
+        if !request.is_read() {
+            return send_method_not_allowed(stream, include_body);
         }
-        let body = serde_json::to_vec(&*state.catalog).context("serialize pack catalog")?;
-        send_response(
-            &mut stream,
-            200,
-            "OK",
-            "application/json; charset=utf-8",
-            &body,
-            "no-store",
-            include_body,
-        )?;
-        return Ok(());
+        if !is_authorized(&request.header, state.access_key.as_deref()) {
+            return send_unauthorized(stream, include_body);
+        }
+        return send_json(stream, 200, &*state.catalog, "no-store", include_body);
     }
 
     if let Some(pack_id) = path
         .strip_prefix("/v1/packs/")
         .and_then(|rest| rest.strip_suffix("/download"))
     {
-        if !is_authorized(&header, state.access_key.as_deref()) {
-            send_unauthorized(&mut stream, include_body)?;
-            return Ok(());
+        if !request.is_read() {
+            return send_method_not_allowed(stream, include_body);
+        }
+        if !is_authorized(&request.header, state.access_key.as_deref()) {
+            return send_unauthorized(stream, include_body);
         }
         if !is_pack_id(pack_id) {
-            send_error(&mut stream, 404, "not found", include_body)?;
-            return Ok(());
+            return send_error(stream, 404, "not found", include_body);
         }
         let Some(pack_path) = state.pack_paths.get(pack_id) else {
-            send_error(&mut stream, 404, "not found", include_body)?;
-            return Ok(());
+            return send_error(stream, 404, "not found", include_body);
         };
         let Some(pack_path) = resolve_pack_file(state, pack_path) else {
-            send_error(&mut stream, 404, "not found", include_body)?;
-            return Ok(());
+            return send_error(stream, 404, "not found", include_body);
         };
         return send_file(
-            &mut stream,
+            stream,
             &pack_path,
             "application/zip",
             "no-store",
@@ -265,21 +570,20 @@ fn handle_connection(mut stream: TcpStream, state: &ServeState) -> Result<()> {
         );
     }
 
+    if !request.is_read() {
+        return send_method_not_allowed(stream, include_body);
+    }
     let Some(relative) = path.strip_prefix('/') else {
-        send_error(&mut stream, 400, "invalid request path", include_body)?;
-        return Ok(());
+        return send_error(stream, 400, "invalid request path", include_body);
     };
     if relative.is_empty() || is_unsafe_relative(relative) {
-        send_error(&mut stream, 404, "not found", include_body)?;
-        return Ok(());
+        return send_error(stream, 404, "not found", include_body);
     }
     if !is_public_file(relative) {
-        send_error(&mut stream, 404, "not found", include_body)?;
-        return Ok(());
+        return send_error(stream, 404, "not found", include_body);
     }
     let Some(file_path) = resolve_file(&state.root, relative) else {
-        send_error(&mut stream, 404, "not found", include_body)?;
-        return Ok(());
+        return send_error(stream, 404, "not found", include_body);
     };
 
     let cache_control = if relative == MANIFEST_NAME {
@@ -290,12 +594,64 @@ fn handle_connection(mut stream: TcpStream, state: &ServeState) -> Result<()> {
         "no-store"
     };
     send_file(
-        &mut stream,
+        stream,
         &file_path,
         content_type(&file_path),
         cache_control,
         include_body,
     )
+}
+
+fn send_account_error(
+    stream: &mut TcpStream,
+    error: AccountError,
+    include_body: bool,
+) -> Result<()> {
+    match error {
+        AccountError::BadRequest(message) => send_error(stream, 400, &message, include_body),
+        AccountError::Unauthorized => send_unauthorized(stream, include_body),
+        AccountError::Conflict(message) => send_error(stream, 409, &message, include_body),
+        AccountError::PayloadTooLarge => {
+            send_error(stream, 413, "request body too large", include_body)
+        }
+        AccountError::RateLimited {
+            retry_after_seconds,
+        } => send_response_extra(
+            stream,
+            429,
+            "Too Many Requests",
+            "application/json; charset=utf-8",
+            b"{\"error\":\"too many rebind attempts\"}\n",
+            "no-store",
+            &[("Retry-After".to_string(), retry_after_seconds.to_string())],
+            include_body,
+        ),
+        AccountError::Internal(error) => {
+            eprintln!("account store error: {error:#}");
+            send_error(stream, 500, "internal server error", include_body)
+        }
+    }
+}
+
+fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
+    serde_json::from_slice(body).ok()
+}
+
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    for pair in query?.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some(key) = percent_decode(key) else {
+            continue;
+        };
+        if key == name {
+            return percent_decode(value).or_else(|| Some(value.to_string()));
+        }
+    }
+    None
+}
+
+fn send_method_not_allowed(stream: &mut TcpStream, include_body: bool) -> Result<()> {
+    send_error(stream, 405, "method not allowed", include_body)
 }
 
 fn build_pack_catalog(
@@ -467,28 +823,16 @@ fn is_pack_id(value: &str) -> bool {
 }
 
 fn send_unauthorized(stream: &mut TcpStream, include_body: bool) -> Result<()> {
-    let body = b"{\"error\":\"unauthorized\"}\n";
-    let response = format!(
-        "HTTP/1.1 401 Unauthorized\r\n\
-         Server: {SERVER_VERSION}\r\n\
-         Content-Type: application/json; charset=utf-8\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
-         WWW-Authenticate: Bearer\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Connection: close\r\n\
-         \r\n",
-        body.len()
-    );
-    stream
-        .write_all(response.as_bytes())
-        .context("write unauthorized headers")?;
-    if include_body {
-        stream
-            .write_all(body)
-            .context("write unauthorized response body")?;
-    }
-    Ok(())
+    send_response_extra(
+        stream,
+        401,
+        "Unauthorized",
+        "application/json; charset=utf-8",
+        b"{\"error\":\"unauthorized\"}\n",
+        "no-store",
+        &[("WWW-Authenticate".to_string(), "Bearer".to_string())],
+        include_body,
+    )
 }
 
 fn resolve_file(root: &Path, relative: &str) -> Option<PathBuf> {
@@ -537,11 +881,36 @@ fn send_file(
         .metadata()
         .with_context(|| format!("inspect {}", path.display()))?
         .len();
-    write_headers(stream, 200, "OK", content_type, length, cache_control)?;
+    write_headers(stream, 200, "OK", content_type, length, cache_control, &[])?;
     if include_body {
         std::io::copy(&mut file, stream).context("stream response body")?;
     }
     Ok(())
+}
+
+fn send_json<T: Serialize>(
+    stream: &mut TcpStream,
+    status: u16,
+    value: &T,
+    cache_control: &str,
+    include_body: bool,
+) -> Result<()> {
+    let body = match serde_json::to_vec(value) {
+        Ok(body) => body,
+        Err(error) => {
+            eprintln!("serialize response: {error:#}");
+            return send_error(stream, 500, "internal server error", include_body);
+        }
+    };
+    send_response(
+        stream,
+        status,
+        reason(status),
+        "application/json; charset=utf-8",
+        &body,
+        cache_control,
+        include_body,
+    )
 }
 
 fn send_error(
@@ -550,13 +919,15 @@ fn send_error(
     message: &str,
     include_body: bool,
 ) -> Result<()> {
-    let body = format!("{{\"error\":{message:?}}}\n");
+    let mut body = serde_json::to_vec(&serde_json::json!({ "error": message }))
+        .context("serialize error response")?;
+    body.push(b'\n');
     send_response(
         stream,
         status,
         reason(status),
         "application/json; charset=utf-8",
-        body.as_bytes(),
+        &body,
         "no-store",
         include_body,
     )
@@ -571,6 +942,29 @@ fn send_response(
     cache_control: &str,
     include_body: bool,
 ) -> Result<()> {
+    send_response_extra(
+        stream,
+        status,
+        reason,
+        content_type,
+        body,
+        cache_control,
+        &[],
+        include_body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_response_extra(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    cache_control: &str,
+    extra_headers: &[(String, String)],
+    include_body: bool,
+) -> Result<()> {
     write_headers(
         stream,
         status,
@@ -578,6 +972,7 @@ fn send_response(
         content_type,
         body.len() as u64,
         cache_control,
+        extra_headers,
     )?;
     if include_body {
         stream.write_all(body).context("write response body")?;
@@ -592,17 +987,23 @@ fn write_headers(
     content_type: &str,
     length: u64,
     cache_control: &str,
+    extra_headers: &[(String, String)],
 ) -> Result<()> {
-    let response = format!(
+    let mut response = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Server: {SERVER_VERSION}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {length}\r\n\
          Cache-Control: {cache_control}\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Connection: close\r\n\
-         \r\n"
+         X-Content-Type-Options: nosniff\r\n"
     );
+    for (name, value) in extra_headers {
+        response.push_str(name);
+        response.push_str(": ");
+        response.push_str(value);
+        response.push_str("\r\n");
+    }
+    response.push_str("Connection: close\r\n\r\n");
     stream
         .write_all(response.as_bytes())
         .context("write response headers")
@@ -615,7 +1016,13 @@ fn reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
         _ => "Error",
     }
 }
@@ -634,6 +1041,14 @@ fn content_type(path: &Path) -> &'static str {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("toml" | "txt" | "cfg" | "conf" | "properties") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+fn account_mode_name(mode: AccountMode) -> &'static str {
+    match mode {
+        AccountMode::Offline => "offline",
+        AccountMode::Managed => "managed",
+        AccountMode::Mixed => "mixed",
     }
 }
 
@@ -669,7 +1084,8 @@ fn hex_digit(value: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_state, percent_decode, serve_listener};
+    use super::{ServeState, load_state, percent_decode, serve_listener};
+    use mossbridge_protocol::{AccountMode, AccountServerConfig, EnrollAccountResponse};
     use serde_json::json;
     use std::fs;
     use std::io::{Read, Write};
@@ -707,6 +1123,43 @@ mod tests {
         }
     }
 
+    fn write_manifest(root: &Path) {
+        fs::create_dir_all(root).unwrap();
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "schemaVersion": 1,
+                "name": "Test",
+                "packVersion": "1.0.0",
+                "revision": "b".repeat(64),
+                "server": "play.example.com:25565",
+                "files": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn start_server(
+        state: ServeState,
+    ) -> (
+        SocketAddr,
+        Arc<AtomicBool>,
+        thread::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || serve_listener(listener, state, server_stop));
+        (address, stop, handle)
+    }
+
+    fn stop_server(stop: Arc<AtomicBool>, handle: thread::JoinHandle<anyhow::Result<()>>) {
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap().unwrap();
+    }
+
     #[test]
     fn decodes_percent_encoded_paths() {
         assert_eq!(
@@ -719,40 +1172,45 @@ mod tests {
     #[test]
     fn serves_manifest_and_content_with_cache_headers() {
         let temporary = TemporaryDirectory::new("http");
-        let root = temporary.path();
+        let root = temporary.path().join("public");
+        write_manifest(&root);
         let digest = "a".repeat(64);
         let content = b"example";
         let content_path = root.join("files").join(&digest).join("mods/example.jar");
         fs::create_dir_all(content_path.parent().unwrap()).unwrap();
         fs::write(&content_path, content).unwrap();
+        let manifest = json!({
+            "schemaVersion": 1,
+            "name": "Test",
+            "packVersion": "1.0.0",
+            "revision": "b".repeat(64),
+            "server": "play.example.com:25565",
+            "fileCount": 1,
+            "totalBytes": content.len(),
+            "files": [{
+                "path": "mods/example.jar",
+                "sha256": digest,
+                "size": content.len(),
+                "url": format!("files/{digest}/mods/example.jar"),
+                "side": "client"
+            }]
+        });
         fs::write(
             root.join("manifest.json"),
-            serde_json::to_vec(&json!({
-                "schemaVersion": 1,
-                "name": "Test",
-                "packVersion": "1.0.0",
-                "revision": "b".repeat(64),
-                "server": "play.example.com:25565",
-                "fileCount": 1,
-                "totalBytes": content.len(),
-                "files": [{
-                    "path": "mods/example.jar",
-                    "sha256": digest,
-                    "size": content.len(),
-                    "url": format!("files/{digest}/mods/example.jar"),
-                    "side": "client"
-                }]
-            }))
-            .unwrap(),
+            serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_stop = Arc::clone(&stop);
-        let state = load_state(root.to_path_buf(), None, None, None).unwrap();
-        let handle = thread::spawn(move || serve_listener(listener, state, server_stop));
+        let state = load_state(
+            root.to_path_buf(),
+            None,
+            None,
+            None,
+            &temporary.path().join("state"),
+            AccountMode::Offline,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
 
         let health = request(address, "/healthz");
         assert_eq!(health.status, 200);
@@ -778,28 +1236,14 @@ mod tests {
         let root_response = request(address, "/");
         assert_eq!(root_response.status, 404);
 
-        stop.store(true, Ordering::Relaxed);
-        handle.join().unwrap().unwrap();
+        stop_server(stop, handle);
     }
 
     #[test]
     fn serves_authenticated_pack_catalog_and_downloads() {
         let temporary = TemporaryDirectory::new("packs");
         let root = temporary.path().join("public");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("manifest.json"),
-            serde_json::to_vec(&json!({
-                "schemaVersion": 1,
-                "name": "Test",
-                "packVersion": "1.0.0",
-                "revision": "b".repeat(64),
-                "server": "play.example.com:25565",
-                "files": []
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        write_manifest(&root);
         let packs = temporary.path().join("packs");
         fs::create_dir_all(&packs).unwrap();
         fs::write(packs.join("Rhyme.mrpack"), b"pack contents").unwrap();
@@ -808,18 +1252,16 @@ mod tests {
         fs::create_dir_all(anonymous_static_pack.parent().unwrap()).unwrap();
         fs::write(&anonymous_static_pack, b"must not be public").unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_stop = Arc::clone(&stop);
         let state = load_state(
             root.to_path_buf(),
             Some(&packs),
             Some("0123456789abcdef".to_string()),
             Some("play.example.com:25565".to_string()),
+            &temporary.path().join("state"),
+            AccountMode::Offline,
         )
         .unwrap();
-        let handle = thread::spawn(move || serve_listener(listener, state, server_stop));
+        let (address, stop, handle) = start_server(state);
 
         let unauthorized = request(address, "/v1/packs");
         assert_eq!(unauthorized.status, 401);
@@ -864,33 +1306,25 @@ mod tests {
         assert_eq!(head.status, 200);
         assert!(head.body.is_empty());
 
-        stop.store(true, Ordering::Relaxed);
-        handle.join().unwrap().unwrap();
+        stop_server(stop, handle);
     }
 
     #[test]
     fn serves_an_empty_pack_catalog_when_directory_is_not_configured() {
         let temporary = TemporaryDirectory::new("empty-packs");
-        let root = temporary.path();
-        fs::write(
-            root.join("manifest.json"),
-            serde_json::to_vec(&json!({
-                "schemaVersion": 1,
-                "name": "Test",
-                "packVersion": "1.0.0",
-                "revision": "b".repeat(64),
-                "files": []
-            }))
-            .unwrap(),
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+
+        let state = load_state(
+            root.to_path_buf(),
+            None,
+            None,
+            None,
+            &temporary.path().join("state"),
+            AccountMode::Offline,
         )
         .unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_stop = Arc::clone(&stop);
-        let state = load_state(root.to_path_buf(), None, None, None).unwrap();
-        let handle = thread::spawn(move || serve_listener(listener, state, server_stop));
+        let (address, stop, handle) = start_server(state);
 
         let response = request(address, "/v1/packs");
         assert_eq!(response.status, 200);
@@ -898,26 +1332,14 @@ mod tests {
             serde_json::from_slice(&response.body).unwrap();
         assert!(catalog.packs.is_empty());
 
-        stop.store(true, Ordering::Relaxed);
-        handle.join().unwrap().unwrap();
+        stop_server(stop, handle);
     }
 
     #[test]
     fn rejects_a_pack_directory_inside_the_publish_root() {
         let temporary = TemporaryDirectory::new("packs-inside-root");
-        let root = temporary.path();
-        fs::write(
-            root.join("manifest.json"),
-            serde_json::to_vec(&json!({
-                "schemaVersion": 1,
-                "name": "Test",
-                "packVersion": "1.0.0",
-                "revision": "b".repeat(64),
-                "files": []
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let root = temporary.path().join("public");
+        write_manifest(&root);
         let packs = root.join("packs");
         fs::create_dir_all(&packs).unwrap();
         fs::write(packs.join("Rhyme.mrpack"), b"pack contents").unwrap();
@@ -927,10 +1349,278 @@ mod tests {
             Some(&packs),
             Some("0123456789abcdef".to_string()),
             None,
+            &temporary.path().join("state"),
+            AccountMode::Offline,
         )
-        .expect_err("reject authenticated packs inside the public root");
+        .err()
+        .expect("reject authenticated packs inside the public root");
 
         assert!(format!("{error:#}").contains("outside the publish directory"));
+    }
+
+    #[test]
+    fn rejects_an_accounts_directory_inside_the_publish_root() {
+        let temporary = TemporaryDirectory::new("accounts-inside-root");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let accounts = root.join("accounts");
+
+        let error = load_state(
+            root.to_path_buf(),
+            None,
+            None,
+            None,
+            &accounts,
+            AccountMode::Offline,
+        )
+        .err()
+        .expect("reject accounts inside the public root");
+
+        assert!(format!("{error:#}").contains("outside the publish directory"));
+    }
+
+    #[test]
+    fn serves_account_api_and_rotates_rebind_tokens() {
+        let temporary = TemporaryDirectory::new("accounts-api");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let state = load_state(
+            root.to_path_buf(),
+            None,
+            Some("0123456789abcdef".to_string()),
+            Some("play.example.com:25565".to_string()),
+            &temporary.path().join("state"),
+            AccountMode::Mixed,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+
+        let config = request(address, "/v1/accounts/config");
+        assert_eq!(config.status, 200);
+        let config: AccountServerConfig = serde_json::from_slice(&config.body).unwrap();
+        assert_eq!(config.mode, AccountMode::Mixed);
+        assert!(config.enrollment_requires_key);
+        assert_eq!(config.server.as_deref(), Some("play.example.com:25565"));
+
+        let me_without_token = request(address, "/v1/accounts/me");
+        assert_eq!(me_without_token.status, 401);
+        let enroll_without_key = request_json(
+            address,
+            "POST",
+            "/v1/accounts/enroll",
+            "",
+            &json!({"playerName": "Alice", "deviceName": "Laptop"}).to_string(),
+        );
+        assert_eq!(enroll_without_key.status, 401);
+
+        let enrolled = request_json(
+            address,
+            "POST",
+            "/v1/accounts/enroll",
+            "0123456789abcdef",
+            &json!({"playerName": "Alice", "deviceName": "Laptop"}).to_string(),
+        );
+        assert_eq!(enrolled.status, 200);
+        let enrolled: EnrollAccountResponse = serde_json::from_slice(&enrolled.body).unwrap();
+        assert_eq!(enrolled.account.player_name, "Alice");
+        assert_eq!(enrolled.account.account_id, enrolled.account.player_uuid);
+        assert_eq!(enrolled.recovery_code.len(), 6);
+        assert_eq!(enrolled.device_token.len(), 64);
+
+        let duplicate = request_json(
+            address,
+            "POST",
+            "/v1/accounts/enroll",
+            "0123456789abcdef",
+            &json!({"playerName": "ALICE", "deviceName": "Other"}).to_string(),
+        );
+        assert_eq!(duplicate.status, 409);
+
+        let me = request_with_auth(address, "/v1/accounts/me", &enrolled.device_token);
+        assert_eq!(me.status, 200);
+
+        let profile = request(address, "/v1/profiles/alice");
+        assert_eq!(profile.status, 200);
+
+        let png = test_png(64, 64);
+        let skin = request_bytes(
+            address,
+            "PUT",
+            "/v1/accounts/me/skin?model=slim",
+            &enrolled.device_token,
+            Some("image/png"),
+            &png,
+        );
+        assert_eq!(skin.status, 200);
+        let identity: mossbridge_protocol::ServerAccountIdentity =
+            serde_json::from_slice(&skin.body).unwrap();
+        let skin = identity.skin.unwrap();
+        assert_eq!(skin.model, mossbridge_protocol::SkinModel::Slim);
+
+        let skin_download = request(address, &skin.url);
+        assert_eq!(skin_download.status, 200);
+        assert_eq!(skin_download.body, png);
+        assert_eq!(skin_download.header("content-type"), Some("image/png"));
+        assert!(
+            skin_download
+                .header("cache-control")
+                .unwrap()
+                .contains("immutable")
+        );
+
+        let verify = request_json(
+            address,
+            "POST",
+            "/v1/session/verify",
+            "",
+            &json!({
+                "deviceToken": enrolled.device_token,
+                "playerName": "alice"
+            })
+            .to_string(),
+        );
+        assert_eq!(verify.status, 200);
+        let verify: mossbridge_protocol::VerifySessionResponse =
+            serde_json::from_slice(&verify.body).unwrap();
+        assert!(verify.allowed);
+        assert!(verify.account.is_some());
+
+        let wrong_name = request_json(
+            address,
+            "POST",
+            "/v1/session/verify",
+            "",
+            &json!({
+                "deviceToken": enrolled.device_token,
+                "playerName": "Bob"
+            })
+            .to_string(),
+        );
+        let wrong_name: mossbridge_protocol::VerifySessionResponse =
+            serde_json::from_slice(&wrong_name.body).unwrap();
+        assert!(!wrong_name.allowed);
+
+        let guest = request_json(
+            address,
+            "POST",
+            "/v1/session/verify",
+            "",
+            &json!({"deviceToken": ""}).to_string(),
+        );
+        let guest: mossbridge_protocol::VerifySessionResponse =
+            serde_json::from_slice(&guest.body).unwrap();
+        assert!(guest.allowed);
+        assert!(guest.account.is_none());
+
+        let rebound = request_json(
+            address,
+            "POST",
+            "/v1/accounts/rebind",
+            "",
+            &json!({
+                "recoveryCode": enrolled.recovery_code,
+                "deviceName": "Desktop"
+            })
+            .to_string(),
+        );
+        assert_eq!(rebound.status, 200);
+        let rebound: mossbridge_protocol::RebindAccountResponse =
+            serde_json::from_slice(&rebound.body).unwrap();
+        assert_ne!(rebound.device_token, enrolled.device_token);
+        let old_token = request_with_auth(address, "/v1/accounts/me", &enrolled.device_token);
+        assert_eq!(old_token.status, 401);
+        let new_token = request_with_auth(address, "/v1/accounts/me", &rebound.device_token);
+        assert_eq!(new_token.status, 200);
+
+        let deleted = request_empty(
+            address,
+            "DELETE",
+            "/v1/accounts/me/skin",
+            &rebound.device_token,
+        );
+        assert_eq!(deleted.status, 200);
+        let identity: mossbridge_protocol::ServerAccountIdentity =
+            serde_json::from_slice(&deleted.body).unwrap();
+        assert!(identity.skin.is_none());
+        let deleted_skin = request(address, &skin.url);
+        assert_eq!(deleted_skin.status, 404);
+
+        stop_server(stop, handle);
+    }
+
+    #[test]
+    fn managed_mode_rejects_guests_over_http() {
+        let temporary = TemporaryDirectory::new("managed-http");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let state = load_state(
+            root.to_path_buf(),
+            None,
+            Some("0123456789abcdef".to_string()),
+            None,
+            &temporary.path().join("state"),
+            AccountMode::Managed,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+
+        let response = request_json(
+            address,
+            "POST",
+            "/v1/session/verify",
+            "",
+            &json!({"deviceToken": ""}).to_string(),
+        );
+        assert_eq!(response.status, 200);
+        let response: mossbridge_protocol::VerifySessionResponse =
+            serde_json::from_slice(&response.body).unwrap();
+        assert!(!response.allowed);
+
+        stop_server(stop, handle);
+    }
+
+    #[test]
+    fn rejects_bodies_above_route_limits() {
+        let temporary = TemporaryDirectory::new("body-limits");
+        let root = temporary.path().join("public");
+        write_manifest(&root);
+        let state = load_state(
+            root.to_path_buf(),
+            None,
+            None,
+            None,
+            &temporary.path().join("state"),
+            AccountMode::Offline,
+        )
+        .unwrap();
+        let (address, stop, handle) = start_server(state);
+
+        let json_too_large =
+            request_declared_length(address, "POST", "/v1/accounts/enroll", "", 64 * 1024 + 1);
+        assert_eq!(json_too_large.status, 413);
+
+        let skin_too_large = request_declared_length(
+            address,
+            "PUT",
+            "/v1/accounts/me/skin?model=classic",
+            "",
+            256 * 1024 + 1,
+        );
+        assert_eq!(skin_too_large.status, 413);
+
+        stop_server(stop, handle);
+    }
+
+    fn test_png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13_u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        bytes
     }
 
     struct Response {
@@ -962,9 +1652,40 @@ mod tests {
         path: &str,
         token: &str,
     ) -> Response {
+        request_bytes(address, method, path, token, None, &[])
+    }
+
+    fn request_json(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: &str,
+    ) -> Response {
+        request_bytes(
+            address,
+            method,
+            path,
+            token,
+            Some("application/json"),
+            body.as_bytes(),
+        )
+    }
+
+    fn request_empty(address: SocketAddr, method: &str, path: &str, token: &str) -> Response {
+        request_bytes(address, method, path, token, None, &[])
+    }
+
+    fn request_declared_length(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        token: &str,
+        declared_length: usize,
+    ) -> Response {
         let mut stream = TcpStream::connect(address).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let authorization = if token.is_empty() {
             String::new()
@@ -973,11 +1694,51 @@ mod tests {
         };
         write!(
             stream,
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Length: {declared_length}\r\n\r\n"
         )
         .unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
+        parse_response(&response)
+    }
+
+    fn request_bytes(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        token: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Response {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let authorization = if token.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: Bearer {token}\r\n")
+        };
+        let content_type = content_type
+            .map(|value| format!("Content-Type: {value}\r\n"))
+            .unwrap_or_default();
+        let content_length = if matches!(method, "POST" | "PATCH" | "PUT") || !body.is_empty() {
+            format!("Content-Length: {}\r\n", body.len())
+        } else {
+            String::new()
+        };
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}{content_type}{content_length}\r\n"
+        )
+        .unwrap();
+        stream.write_all(body).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        parse_response(&response)
+    }
+
+    fn parse_response(response: &[u8]) -> Response {
         let split = response
             .windows(4)
             .position(|window| window == b"\r\n\r\n")

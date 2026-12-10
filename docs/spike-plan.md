@@ -45,7 +45,7 @@
   - 自动生成最小 `launcher_profiles.json`，installer 日志写入 `<root>/logs/loaders/neoforge-<version>-install.log`
   - `prepare_local_version` 支持 `inheritsFrom` 合并、父/子 libraries 覆盖和 `arguments.jvm/game` 追加；生成加载器同名版本 jar，满足 NeoForge `-DignoreList` 约束
   - 真实启动验证成功：NeoForge `21.1.268` 加载、Minecraft `1.21.1` 进入资源初始化、进程正常退出；classpath 107 项
-  - 启动参数已确认包含 `--quickPlayMultiplayer`，连接地址来自当前实例
+  - 启动参数已确认包含 `--quickPlayMultiplayer`，连接地址来自当前实例；服务器可设置 `autoJoin: false` 关闭直连
   - Forge 已用 `1.21.1` + `52.1.20` 官方 installer 实测安装；版本 JSON 中空下载 URL 的 client artifact 会校验本地文件后复用
   - Fabric `0.16.14` 与 Quilt `0.30.2` 已实测安装，分别生成 `fabric-loader-0.16.14-1.21.1` 与 `quilt-loader-0.30.2-1.21.1`
   - 加载器版本目录和 `launcher_profiles.json` 使用事务备份；保留式备份让 installer 原地修改 profile，失败时恢复原文件
@@ -63,13 +63,20 @@
 - S7 自动更新：完成基础配置（2026-12-10）
   - 接入 Tauri updater 与 process 插件，启动后自动检查，设置页可手动检查并安装
   - 更新端点指向 GitHub Releases 的 `latest.json`，安装包使用 minisign 签名；公钥写配置，私钥只保留在发布机
-  - NSIS 构建已生成 `Mossbridge_0.1.1_x64-setup.exe` 与 `.sig`
+  - NSIS 构建已生成 `Mossbridge_0.1.2_x64-setup.exe` 与 `.sig`
+- S8 私服托管账户与登录桥接：完成基础实现（2026-12-10）
+  - 服务端 CLI 支持 `offline`、`managed`、`mixed`，提供登记、换绑、改名、皮肤和登录校验 API
+  - 客户端保存设备令牌到 Credential Manager；账户中心支持创建、换绑、改名、皮肤上传和预览
+  - NeoForge 1.21.1 桥接源码可构建为 `mossbridge_bridge-1.0.0.jar`，通过设备证明和 CLI 返回的稳定 UUID 替换离线 GameProfile
+  - 登录证明使用域分离哈希和 UUID v8 标记；`managed` 模式强制要求 CLI 访问密钥
+  - 尚未完成真实 NeoForge 服务端登录联调；桥接只覆盖离线模式 1.21.1，皮肤只在启动器预览
 - 已知边界：
   - 微软登录代码已完成，但尚缺 Azure client ID 的真实账号验证
   - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
   - 当前桌面端已支持独立实例目录；版本、运行库和资源文件仍共用
   - 安装版不会打包完整 JRE，首次使用按需下载到共享 Java 目录
-- 下一步：联调 S4 微软登录；其余计划项（CurseForge、完整 ZIP、Forge/Fabric/Quilt、导出、安装回滚、整合包内置服务器地址和自动更新）已完成
+  - NeoForge 登录桥接已编译，但登录阶段 Mixin 尚未在真实服务端完成端到端验证
+- 下一步：联调 S4 微软登录和 S8 NeoForge 登录桥接；其余计划项（CurseForge、完整 ZIP、Forge/Fabric/Quilt、导出、安装回滚、整合包内置服务器地址和自动更新）已完成
 
 ## 1. 为什么先做 Spike
 

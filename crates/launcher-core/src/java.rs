@@ -1,3 +1,4 @@
+use crate::process::hide_console_window;
 use anyhow::{Context, Result, bail};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -8,8 +9,6 @@ use std::time::{Duration, Instant};
 const MAX_SCAN_DEPTH: usize = 6;
 const JAVA_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_JAVA_VERSION_OUTPUT: usize = 64 * 1024;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JavaRuntime {
@@ -337,15 +336,6 @@ fn expand_windows_environment(value: &str) -> String {
     expanded.push_str(remaining);
     expanded
 }
-
-#[cfg(windows)]
-fn hide_console_window(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn hide_console_window(_command: &mut Command) {}
 
 fn deduplicate_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut unique = Vec::new();

@@ -130,6 +130,7 @@ pub fn build(options: &BuildOptions) -> Result<()> {
         &minecraft,
         Some(&loader),
         &server,
+        Some(options.auto_join),
         &files,
     )?;
     let manifest = ServerManifest {
@@ -140,6 +141,7 @@ pub fn build(options: &BuildOptions) -> Result<()> {
         minecraft: Some(minecraft),
         loader: Some(loader),
         server: Some(server),
+        auto_join: Some(options.auto_join),
         generated_at: Some(utc_timestamp()?),
         file_count: Some(files.len()),
         total_bytes: Some(total_bytes),
@@ -629,6 +631,7 @@ mod tests {
             loader_kind: LoaderKind::NeoForge,
             loader_version: "21.1.268".to_string(),
             server: "play.example.com:25565".to_string(),
+            auto_join: true,
             links: None,
             exclude: Vec::new(),
         }
@@ -672,6 +675,7 @@ mod tests {
 
         assert_eq!(manifest.name, "Test Server");
         assert_eq!(manifest.server.as_deref(), Some("play.example.com:25565"));
+        assert_eq!(manifest.auto_join, Some(true));
         assert_eq!(manifest.file_count, Some(2));
         assert_eq!(
             manifest

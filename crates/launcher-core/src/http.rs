@@ -1,3 +1,4 @@
+use crate::process::hide_console_window;
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::{Client, Response};
 use reqwest::redirect::Policy;
@@ -129,13 +130,10 @@ fn proxy_enabled(value: &str) -> bool {
 
 #[cfg(windows)]
 fn query_registry_value(key: &str, name: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-
-    let output = Command::new("reg")
-        .args(["query", key, "/v", name])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
+    let mut command = Command::new("reg");
+    command.args(["query", key, "/v", name]);
+    hide_console_window(&mut command);
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }

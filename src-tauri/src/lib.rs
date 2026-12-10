@@ -1,6 +1,8 @@
 mod commands;
 mod instances;
 mod pack_portal;
+mod server_accounts;
+mod system_memory;
 
 use anyhow::Context;
 use std::sync::{
@@ -19,15 +21,22 @@ pub struct AppState {
     pub(crate) install_root: PathBuf,
     pub(crate) java_root: PathBuf,
     instances: Arc<RwLock<instances::InstanceManager>>,
+    pub(crate) server_accounts: Arc<RwLock<launcher_core::ServerAccountStore>>,
     busy: Arc<AtomicBool>,
 }
 
 impl AppState {
-    fn new(install_root: PathBuf, java_root: PathBuf, manager: instances::InstanceManager) -> Self {
+    fn new(
+        install_root: PathBuf,
+        java_root: PathBuf,
+        manager: instances::InstanceManager,
+        server_accounts: launcher_core::ServerAccountStore,
+    ) -> Self {
         Self {
             install_root,
             java_root,
             instances: Arc::new(RwLock::new(manager)),
+            server_accounts: Arc::new(RwLock::new(server_accounts)),
             busy: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -86,6 +95,17 @@ impl AppState {
             .update_server(server)
     }
 
+    pub(crate) fn update_instance_auto_join(
+        &self,
+        id: &str,
+        auto_join: bool,
+    ) -> anyhow::Result<()> {
+        self.instances
+            .write()
+            .map_err(|_| anyhow::anyhow!("instance state lock is poisoned"))?
+            .update_auto_join_for(id, auto_join)
+    }
+
     pub(crate) fn remove_instance(&self, id: &str, fallback_active: &str) -> anyhow::Result<()> {
         self.instances
             .write()
@@ -118,6 +138,12 @@ pub fn run() {
                 install_root.clone(),
                 instances::DEFAULT_SERVER_ADDRESS,
             )?;
+            let account_store_path = install_root
+                .parent()
+                .context("install root has no parent directory")?
+                .join("server-accounts.json");
+            let server_accounts =
+                launcher_core::ServerAccountStore::load(account_store_path.clone())?;
             let active = manager.active()?;
             log::info!(
                 "launcher started: install root {}, active instance {} ({})",
@@ -126,7 +152,13 @@ pub fn run() {
                 active.game_root.display()
             );
             log::info!("managed Java root: {}", java_root.display());
-            app.manage(AppState::new(install_root, java_root, manager));
+            log::info!("server account store: {}", account_store_path.display());
+            app.manage(AppState::new(
+                install_root,
+                java_root,
+                manager,
+                server_accounts,
+            ));
             if let Err(error) = setup_tray(app.handle()) {
                 log::warn!("could not initialize system tray: {error}");
             }
@@ -142,6 +174,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_launcher_status,
+            commands::get_system_memory,
             commands::get_instances,
             commands::switch_instance,
             commands::create_instance,
@@ -161,6 +194,17 @@ pub fn run() {
             pack_portal::list_server_packs,
             pack_portal::download_server_pack,
             pack_portal::install_pack_instance,
+            server_accounts::list_server_accounts,
+            server_accounts::connect_server_account,
+            server_accounts::enroll_server_account,
+            server_accounts::rebind_server_account,
+            server_accounts::refresh_server_account,
+            server_accounts::rename_server_account,
+            server_accounts::upload_server_account_skin,
+            server_accounts::delete_server_account_skin,
+            server_accounts::delete_server_account,
+            server_accounts::set_active_server_account,
+            server_accounts::get_server_account_skin,
             commands::install_java,
             commands::prepare_game,
             commands::launch_game

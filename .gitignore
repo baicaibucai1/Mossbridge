@@ -1,6 +1,7 @@
 /target
 **/target
 /dist
+/SudaUI/
 /.tools
 /.minecraft-test
 /node_modules
@@ -14,3 +15,5 @@
 *.part-*
 Thumbs.db
 .DS_Store
+docs/test-server.md
+.release-notes/

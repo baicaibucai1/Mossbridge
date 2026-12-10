@@ -1,6 +1,7 @@
 use crate::arguments::{OsContext, collect_arguments};
 use crate::auth::AuthSession;
 use crate::paths::GamePaths;
+use crate::process::hide_console_window;
 use crate::version::InstalledVersion;
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
@@ -21,6 +22,7 @@ pub struct LaunchConfig {
     pub game_dir: PathBuf,
     pub server: Option<String>,
     pub auth: Option<AuthSession>,
+    pub environment: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -30,6 +32,7 @@ pub struct PreparedLaunch {
     pub main_class: String,
     pub game_args: Vec<String>,
     pub game_dir: PathBuf,
+    pub environment: Vec<(String, String)>,
 }
 
 pub fn launch(
@@ -127,6 +130,7 @@ pub fn prepare_launch(
             main_class: main_class.to_string(),
             game_args,
             game_dir: config.game_dir.clone(),
+            environment: config.environment.clone(),
         });
     }
 
@@ -144,6 +148,7 @@ pub fn prepare_launch(
         main_class: main_class.to_string(),
         game_args,
         game_dir: config.game_dir.clone(),
+        environment: config.environment.clone(),
     })
 }
 
@@ -157,6 +162,10 @@ impl PreparedLaunch {
             .current_dir(&self.game_dir)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        for (name, value) in &self.environment {
+            command.env(name, value);
+        }
+        hide_console_window(&mut command);
         command
     }
 
@@ -346,7 +355,7 @@ mod tests {
 
     #[test]
     fn server_enables_minecraft_quick_play_multiplayer_arguments() {
-        let features = build_feature_flags(true, Some("mcp16.rhymc.com:1083"));
+        let features = build_feature_flags(true, Some("play.example.com:25565"));
         let game_arguments = json!([
             {
                 "rules": [{ "action": "allow", "features": { "has_quick_plays_support": true } }],
@@ -361,7 +370,7 @@ mod tests {
             ("quickPlayPath".to_string(), "quickPlay.log".to_string()),
             (
                 "quickPlayMultiplayer".to_string(),
-                "mcp16.rhymc.com:1083".to_string(),
+                "play.example.com:25565".to_string(),
             ),
         ]);
 
@@ -373,10 +382,44 @@ mod tests {
         );
 
         assert!(
-            arguments.windows(2).any(
-                |pair| pair[0] == "--quickPlayMultiplayer" && pair[1] == "mcp16.rhymc.com:1083"
-            )
+            arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--quickPlayMultiplayer"
+                    && pair[1] == "play.example.com:25565")
         );
+    }
+
+    #[test]
+    fn disabled_auto_join_does_not_enable_quick_play_arguments() {
+        let features = build_feature_flags(true, None);
+        let game_arguments = json!([
+            {
+                "rules": [{ "action": "allow", "features": { "has_quick_plays_support": true } }],
+                "value": ["--quickPlayPath", "${quickPlayPath}"]
+            },
+            {
+                "rules": [{ "action": "allow", "features": { "is_quick_play_multiplayer": true } }],
+                "value": ["--quickPlayMultiplayer", "${quickPlayMultiplayer}"]
+            }
+        ]);
+        let substitutions = HashMap::from([
+            ("quickPlayPath".to_string(), "quickPlay.log".to_string()),
+            (
+                "quickPlayMultiplayer".to_string(),
+                "play.example.com:25565".to_string(),
+            ),
+        ]);
+
+        let arguments = collect_arguments(
+            &game_arguments,
+            &features,
+            &OsContext::default(),
+            &substitutions,
+        );
+
+        assert!(!arguments.iter().any(|argument| {
+            argument == "--quickPlayPath" || argument == "--quickPlayMultiplayer"
+        }));
     }
 
     #[test]
@@ -402,6 +445,7 @@ mod tests {
             height: 720,
             game_dir: PathBuf::new(),
             server: None,
+            environment: Vec::new(),
             auth: Some(AuthSession {
                 access_token: "fixture-access".to_string(),
                 username: "OnlinePlayer".to_string(),

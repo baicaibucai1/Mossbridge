@@ -24,6 +24,7 @@ pub struct LauncherStatus {
     instance_id: String,
     instance_name: String,
     instance_server: String,
+    instance_auto_join: bool,
     java_path: Option<String>,
     java_version: Option<String>,
     java_error: Option<String>,
@@ -31,6 +32,13 @@ pub struct LauncherStatus {
     java_install_supported: bool,
     game_version: String,
     curseforge_key_configured: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMemoryStatus {
+    total_mb: u64,
+    available_mb: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -58,6 +66,12 @@ pub struct LaunchRequest {
     server: Option<String>,
     width: u32,
     height: u32,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    mouse_sensitivity: Option<f32>,
+    #[serde(default)]
+    master_volume: Option<f32>,
     #[serde(default)]
     client_id: Option<String>,
 }
@@ -99,6 +113,7 @@ pub struct PackInspection {
     loader: Option<LoaderRef>,
     pub(crate) server: Option<String>,
     pub(crate) server_name: Option<String>,
+    auto_join: bool,
     file_count: usize,
     client_file_count: usize,
     hashed_file_count: usize,
@@ -146,6 +161,16 @@ pub async fn get_launcher_status(state: State<'_, AppState>) -> Result<LauncherS
         .map_err(|error| format!("运行环境检查任务失败: {error}"))?
 }
 
+#[tauri::command]
+pub fn get_system_memory() -> Result<SystemMemoryStatus, String> {
+    let memory = crate::system_memory::read_system_memory()
+        .ok_or_else(|| "无法读取系统内存信息".to_string())?;
+    Ok(SystemMemoryStatus {
+        total_mb: memory.total_mb,
+        available_mb: memory.available_mb,
+    })
+}
+
 fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
     let instance = state
         .active_instance()
@@ -171,6 +196,7 @@ fn build_launcher_status(state: &AppState) -> Result<LauncherStatus, String> {
         instance_id: instance.id,
         instance_name: instance.name,
         instance_server: instance.server,
+        instance_auto_join: instance.auto_join,
         java_path: java
             .as_ref()
             .map(|runtime| runtime.path.to_string_lossy().into_owned()),
@@ -284,6 +310,7 @@ pub async fn export_instance_pack(
         game_version,
         loader: instance.loader,
         server: Some(instance.server),
+        auto_join: instance.auto_join,
         include_user_files: request.include_user_files,
     };
     let app_for_task = app.clone();
@@ -413,6 +440,7 @@ pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result
         loader: descriptor.loader,
         server: descriptor.server,
         server_name: descriptor.server_name,
+        auto_join: descriptor.auto_join,
         file_count,
         client_file_count,
         hashed_file_count,
@@ -497,6 +525,11 @@ pub async fn check_server_sync(
         )
     {
         log::warn!("could not persist server runtime metadata: {error:#}");
+    }
+    if let Some(auto_join) = status.auto_join
+        && let Err(error) = state.update_instance_auto_join(&instance_id, auto_join)
+    {
+        log::warn!("could not persist server auto-join setting: {error:#}");
     }
     Ok(status)
 }
@@ -693,6 +726,8 @@ pub async fn launch_game(
     let instance = state
         .active_instance()
         .map_err(|error| format!("读取当前实例失败: {error:#}"))?;
+    let launch_account = crate::server_accounts::resolve_launch_account(&state, &instance.server)
+        .map_err(|error| format!("读取当前实例服务器账户失败: {error:#}"))?;
     let java = detect_java(&java_roots(&state), REQUIRED_JAVA_MAJOR)
         .map_err(|error| format!("{error:#}"))?;
     log::info!("launch requested with {}", java.path.display());
@@ -705,6 +740,7 @@ pub async fn launch_game(
     let state_for_task = state.clone();
     let install_root = state.install_root.clone();
     let instance_root = instance.game_root.clone();
+    let auto_join = instance.auto_join;
     let java_path = java.path;
     let joined = tauri::async_runtime::spawn_blocking(move || -> anyhow::Result<u32> {
         emit_stage(
@@ -715,7 +751,7 @@ pub async fn launch_game(
         );
         let paths = GamePaths::new(install_root);
         let client = http::client()?;
-        let auth = if saved_profile()?.is_some() {
+        let mut auth = if launch_account.is_none() && saved_profile()?.is_some() {
             emit_stage(&app_for_task, "checking", "正在刷新微软账号令牌", "info");
             let client_id = resolve_microsoft_client_id(request.client_id.as_deref())
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -724,10 +760,58 @@ pub async fn launch_game(
         } else {
             None
         };
-        let username = auth
-            .as_ref()
-            .map(|session| session.username().to_string())
-            .unwrap_or(request.username);
+        let mut launch_uuid = None;
+        let environment = Vec::new();
+        let username = if let Some(account) = &launch_account {
+            emit_stage(
+                &app_for_task,
+                "checking",
+                "正在验证 Mossbridge 服务器账户",
+                "info",
+            );
+            let verification = launcher_core::verify_account_session(
+                &account.cli_url,
+                &account.device_token,
+                Some(&account.account.player_name),
+            )?;
+            if !verification.allowed {
+                anyhow::bail!(
+                    "服务器账户验证失败：{}",
+                    verification
+                        .reason
+                        .unwrap_or_else(|| "服务器拒绝了当前账户".to_string())
+                );
+            }
+            auth = None;
+            let device_proof = mossbridge_protocol::device_proof_from_token(&account.device_token)
+                .map_err(|error| anyhow::anyhow!("生成服务器账户登录证明失败: {error:#}"))?;
+            launch_uuid = Some(device_proof);
+            account.account.player_name.clone()
+        } else {
+            auth.as_ref()
+                .map(|session| session.username().to_string())
+                .unwrap_or(request.username)
+        };
+        let game_options = launcher_core::GameOptions {
+            language: request
+                .language
+                .as_deref()
+                .unwrap_or(launcher_core::DEFAULT_GAME_LANGUAGE)
+                .to_string(),
+            mouse_sensitivity: request
+                .mouse_sensitivity
+                .unwrap_or(launcher_core::DEFAULT_MOUSE_SENSITIVITY),
+            master_volume: request
+                .master_volume
+                .unwrap_or(launcher_core::DEFAULT_MASTER_VOLUME),
+        };
+        emit_stage(
+            &app_for_task,
+            "preparing",
+            "正在同步 Minecraft 游戏偏好",
+            "info",
+        );
+        launcher_core::configure_game_options(&instance_root, &game_options)?;
         let installed = prepare_instance_runtime(
             &client,
             &paths,
@@ -742,13 +826,14 @@ pub async fn launch_game(
         let config = LaunchConfig {
             java: java_path,
             username,
-            uuid: None,
+            uuid: launch_uuid,
             memory_mb: request.memory_mb,
             width: request.width,
             height: request.height,
             game_dir: instance_root,
-            server: request.server,
+            server: if auto_join { request.server } else { None },
             auth,
+            environment,
         };
         let mut child = launch(&installed, &paths, &config)?;
         let pid = child.id();
@@ -922,6 +1007,24 @@ fn normalize_launch_request(mut request: LaunchRequest) -> Result<LaunchRequest,
         .server
         .map(|server| server.trim().to_string())
         .filter(|server| !server.is_empty());
+    let game_options = launcher_core::GameOptions {
+        language: request
+            .language
+            .as_deref()
+            .unwrap_or(launcher_core::DEFAULT_GAME_LANGUAGE)
+            .to_string(),
+        mouse_sensitivity: request
+            .mouse_sensitivity
+            .unwrap_or(launcher_core::DEFAULT_MOUSE_SENSITIVITY),
+        master_volume: request
+            .master_volume
+            .unwrap_or(launcher_core::DEFAULT_MASTER_VOLUME),
+    }
+    .normalized()
+    .map_err(|error| format!("{error:#}"))?;
+    request.language = Some(game_options.language);
+    request.mouse_sensitivity = Some(game_options.mouse_sensitivity);
+    request.master_volume = Some(game_options.master_volume);
     request.client_id = request
         .client_id
         .map(|client_id| client_id.trim().to_string())
@@ -941,6 +1044,9 @@ mod tests {
             server: Some("  ".to_string()),
             width: 1280,
             height: 720,
+            language: None,
+            mouse_sensitivity: None,
+            master_volume: None,
             client_id: None,
         }
     }
@@ -957,6 +1063,9 @@ mod tests {
         value.memory_mb = 32;
         value.width = 100;
         value.height = 100;
+        value.language = Some("EN_US".to_string());
+        value.mouse_sensitivity = Some(2.0);
+        value.master_volume = Some(-0.5);
         value.client_id = Some("  azure-app-id  ".to_string());
 
         let normalized = normalize_launch_request(value).unwrap();
@@ -964,6 +1073,18 @@ mod tests {
         assert_eq!(normalized.width, 854);
         assert_eq!(normalized.height, 480);
         assert!(normalized.server.is_none());
+        assert_eq!(normalized.language.as_deref(), Some("en_us"));
+        assert_eq!(normalized.mouse_sensitivity, Some(1.0));
+        assert_eq!(normalized.master_volume, Some(0.0));
         assert_eq!(normalized.client_id.as_deref(), Some("azure-app-id"));
+    }
+
+    #[test]
+    fn applies_uniform_game_preference_defaults() {
+        let normalized = normalize_launch_request(request("Player")).unwrap();
+
+        assert_eq!(normalized.language.as_deref(), Some("zh_cn"));
+        assert_eq!(normalized.mouse_sensitivity, Some(0.5));
+        assert_eq!(normalized.master_volume, Some(1.0));
     }
 }

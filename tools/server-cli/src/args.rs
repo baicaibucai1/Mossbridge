@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use mossbridge_protocol::LoaderKind;
+use mossbridge_protocol::{AccountMode, LoaderKind};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -12,6 +12,7 @@ pub struct BuildOptions {
     pub loader_kind: LoaderKind,
     pub loader_version: String,
     pub server: String,
+    pub auto_join: bool,
     pub links: Option<PathBuf>,
     pub exclude: Vec<String>,
 }
@@ -26,6 +27,7 @@ pub struct PackOptions {
     pub loader_kind: LoaderKind,
     pub loader_version: String,
     pub server: String,
+    pub auto_join: bool,
     pub exclude: Vec<String>,
 }
 
@@ -36,6 +38,8 @@ pub struct ServeOptions {
     pub port: u16,
     pub packs_dir: Option<PathBuf>,
     pub access_key: Option<String>,
+    pub accounts_dir: PathBuf,
+    pub account_mode: AccountMode,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +81,7 @@ fn parse_pack(arguments: &[String]) -> Result<PackOptions> {
     let mut loader_kind = LoaderKind::Vanilla;
     let mut loader_version = String::new();
     let mut server = None;
+    let mut auto_join = true;
     let mut exclude = Vec::new();
 
     let mut index = 0;
@@ -96,6 +101,7 @@ fn parse_pack(arguments: &[String]) -> Result<PackOptions> {
                 loader_version = value(arguments, &mut index, "--loader-version")?
             }
             "--server" => server = Some(value(arguments, &mut index, "--server")?),
+            "--no-auto-join" => auto_join = false,
             "--exclude" => exclude.push(value(arguments, &mut index, "--exclude")?),
             "-h" | "--help" => {
                 print!("{}", help());
@@ -115,6 +121,7 @@ fn parse_pack(arguments: &[String]) -> Result<PackOptions> {
         loader_kind,
         loader_version,
         server: server.ok_or_else(|| anyhow::anyhow!("--server is required"))?,
+        auto_join,
         exclude,
     })
 }
@@ -128,6 +135,7 @@ fn parse_build(arguments: &[String]) -> Result<BuildOptions> {
     let mut loader_kind = LoaderKind::Vanilla;
     let mut loader_version = String::new();
     let mut server = None;
+    let mut auto_join = true;
     let mut links = None;
     let mut exclude = Vec::new();
 
@@ -148,6 +156,7 @@ fn parse_build(arguments: &[String]) -> Result<BuildOptions> {
                 loader_version = value(arguments, &mut index, "--loader-version")?
             }
             "--server" => server = Some(value(arguments, &mut index, "--server")?),
+            "--no-auto-join" => auto_join = false,
             "--links" => links = Some(PathBuf::from(value(arguments, &mut index, "--links")?)),
             "--exclude" => exclude.push(value(arguments, &mut index, "--exclude")?),
             "-h" | "--help" => {
@@ -168,6 +177,7 @@ fn parse_build(arguments: &[String]) -> Result<BuildOptions> {
         loader_kind,
         loader_version,
         server: server.ok_or_else(|| anyhow::anyhow!("--server is required"))?,
+        auto_join,
         links,
         exclude,
     })
@@ -201,6 +211,8 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
     let mut port = 35384_u16;
     let mut packs_dir = None;
     let mut access_key = None;
+    let mut accounts_dir = PathBuf::from(".mossbridge-accounts");
+    let mut account_mode = AccountMode::Offline;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -210,6 +222,12 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
                 packs_dir = Some(PathBuf::from(value(arguments, &mut index, "--packs-dir")?))
             }
             "--access-key" => access_key = Some(value(arguments, &mut index, "--access-key")?),
+            "--accounts-dir" => {
+                accounts_dir = PathBuf::from(value(arguments, &mut index, "--accounts-dir")?)
+            }
+            "--account-mode" => {
+                account_mode = parse_account_mode(&value(arguments, &mut index, "--account-mode")?)?
+            }
             "--port" => {
                 let raw = value(arguments, &mut index, "--port")?;
                 port = raw
@@ -234,13 +252,29 @@ fn parse_serve(arguments: &[String]) -> Result<ServeOptions> {
         }
     }
     let access_key = access_key.map(normalize_access_key).transpose()?;
+    if account_mode == AccountMode::Managed && access_key.is_none() {
+        bail!(
+            "--account-mode managed requires --access-key or MOSSBRIDGE_ACCESS_KEY so registration cannot be claimed by guests"
+        );
+    }
     Ok(ServeOptions {
         root: root.ok_or_else(|| anyhow::anyhow!("--root is required"))?,
         bind,
         port,
         packs_dir,
         access_key,
+        accounts_dir,
+        account_mode,
     })
+}
+
+fn parse_account_mode(value: &str) -> Result<AccountMode> {
+    match value.to_ascii_lowercase().as_str() {
+        "offline" => Ok(AccountMode::Offline),
+        "managed" => Ok(AccountMode::Managed),
+        "mixed" => Ok(AccountMode::Mixed),
+        _ => bail!("unknown account mode {value:?}; expected offline, managed, or mixed"),
+    }
 }
 
 fn normalize_access_key(value: String) -> Result<String> {
@@ -273,19 +307,20 @@ fn parse_loader(value: String) -> Result<LoaderKind> {
 }
 
 pub fn help() -> &'static str {
-    "Mossbridge client update manifest server
+    "Mossbridge client update and server account service
 
 Usage:
   mossbridge-server build --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]
   mossbridge-server pack --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]
   mossbridge-server inspect --root <publish-dir> [--json]
-  mossbridge-server serve --root <publish-dir> [--bind 0.0.0.0] [--port 35384] [--packs-dir <dir>] [--access-key <key>]
+  mossbridge-server serve --root <publish-dir> [--bind 0.0.0.0] [--port 35384] [--packs-dir <dir>] [--access-key <key>] [--accounts-dir <dir>] [--account-mode offline|managed|mixed]
 
 Build options:
   --name <name>                 Server display name
   --minecraft <version>         Minecraft version, default 1.21.1
   --loader-kind <kind>          vanilla, fabric, quilt, forge, or neoforge
   --loader-version <version>    Loader version
+  --no-auto-join                Launch to the main menu instead of joining directly
   --links <file.json>           Map client paths to external HTTP(S) URLs
   --exclude <glob>              Exclude additional files; repeatable
 
@@ -294,17 +329,22 @@ Pack options:
   --minecraft <version>         Minecraft version, default 1.21.1
   --loader-kind <kind>          vanilla, fabric, quilt, forge, or neoforge
   --loader-version <version>    Loader version
+  --no-auto-join                Launch to the main menu instead of joining directly
   --exclude <glob>              Exclude additional files; repeatable
 
 Serve options:
   --packs-dir <dir>             Publish top-level .mrpack files as an authenticated catalog
-  --access-key <key>            Bearer token for the pack catalog; or MOSSBRIDGE_ACCESS_KEY
+  --access-key <key>            Bearer token for the pack catalog and account enrollment; or MOSSBRIDGE_ACCESS_KEY
+  --accounts-dir <dir>          Account data directory outside the publish root, default .mossbridge-accounts
+  --account-mode <mode>         offline, managed, or mixed; default offline
 "
 }
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_access_key;
+    use super::{Command, normalize_access_key, parse, parse_account_mode};
+    use mossbridge_protocol::AccountMode;
+    use std::path::PathBuf;
 
     #[test]
     fn validates_access_keys_as_http_bearer_tokens() {
@@ -316,5 +356,47 @@ mod tests {
         assert!(normalize_access_key("        ".to_string()).is_err());
         assert!(normalize_access_key("密钥密钥密钥".to_string()).is_err());
         assert!(normalize_access_key("valid-token\nnext".to_string()).is_err());
+    }
+
+    #[test]
+    fn parses_account_modes() {
+        assert_eq!(parse_account_mode("offline").unwrap(), AccountMode::Offline);
+        assert_eq!(parse_account_mode("MANAGED").unwrap(), AccountMode::Managed);
+        assert_eq!(parse_account_mode("mixed").unwrap(), AccountMode::Mixed);
+        assert!(parse_account_mode("online").is_err());
+    }
+
+    #[test]
+    fn parses_account_serve_options() {
+        let command = parse(
+            [
+                "serve",
+                "--root",
+                "public",
+                "--accounts-dir",
+                "state",
+                "--account-mode",
+                "Managed",
+                "--access-key",
+                "0123456789abcdef",
+            ]
+            .map(str::to_string),
+        )
+        .unwrap();
+        let Command::Serve(options) = command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(options.root, PathBuf::from("public"));
+        assert_eq!(options.accounts_dir, PathBuf::from("state"));
+        assert_eq!(options.account_mode, AccountMode::Managed);
+        assert_eq!(options.access_key.as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn managed_mode_requires_registration_auth() {
+        let error =
+            parse(["serve", "--root", "public", "--account-mode", "managed"].map(str::to_string))
+                .unwrap_err();
+        assert!(error.to_string().contains("requires --access-key"));
     }
 }

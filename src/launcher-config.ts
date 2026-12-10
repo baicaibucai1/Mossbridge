@@ -1,4 +1,4 @@
-export const DEFAULT_SERVER_ADDRESS = "mcp16.rhymc.com:1083";
+export const DEFAULT_SERVER_ADDRESS = "play.example.com:25565";
 
 export const BOOT_MIN_DURATION_MS = 1_100;
 export const SERVER_REFRESH_INTERVAL_MS = 60_000;
