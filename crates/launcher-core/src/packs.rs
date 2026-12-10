@@ -3,7 +3,10 @@ use crate::http;
 use crate::transaction::FileTransaction;
 use anyhow::{Context, Result, bail};
 pub use mossbridge_protocol::{LoaderKind, LoaderRef};
-use mossbridge_protocol::{MAX_CLIENT_FILE_BYTES, MAX_CLIENT_TOTAL_BYTES, validate_relative_path};
+use mossbridge_protocol::{
+    MAX_CLIENT_FILE_BYTES, MAX_CLIENT_TOTAL_BYTES, MAX_PACK_METADATA_BYTES, PACK_METADATA_PATH,
+    PackServerMetadata, validate_pack_server_metadata, validate_relative_path,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -103,6 +106,8 @@ pub struct PackDescriptor {
     pub version: String,
     pub game_version: Option<String>,
     pub loader: Option<LoaderRef>,
+    pub server: Option<String>,
+    pub server_name: Option<String>,
     pub files: Vec<PackFile>,
     pub overrides: Vec<PackOverride>,
     pub packages: Vec<PackPackage>,
@@ -178,6 +183,8 @@ pub struct PackExportOptions {
     pub version: String,
     pub game_version: String,
     pub loader: Option<LoaderRef>,
+    pub server: Option<String>,
+    pub server_name: Option<String>,
     pub include_user_files: bool,
 }
 
@@ -458,7 +465,7 @@ pub fn inspect_pack(path: &Path) -> Result<PackDescriptor> {
         return parse_modrinth_pack(&mut archive, &entries, &location);
     }
     if let Some((location, manifest)) = curseforge.into_iter().next() {
-        return parse_curseforge_pack(&entries, path, &location, manifest);
+        return parse_curseforge_pack(&mut archive, &entries, path, &location, manifest);
     }
     if let Some(location) = multimc {
         return parse_multimc_pack(&mut archive, &entries, &index, path, &location);
@@ -497,6 +504,7 @@ fn parse_modrinth_pack(
     let mut missing = Vec::new();
     let files = parse_pack_files(index.files, &mut warnings)?;
     let overrides = collect_overrides(entries, &location.root)?;
+    let (server, server_name) = read_pack_server_metadata(archive, entries, &mut warnings);
     let (game_version, loader) =
         resolve_dependencies(&index.dependencies, &mut warnings, &mut missing)?;
 
@@ -517,6 +525,9 @@ fn parse_modrinth_pack(
     if !overrides.is_empty() {
         evidence.push(format!("发现 {} 个 overrides 文件", overrides.len()));
     }
+    if let Some(server) = &server {
+        evidence.push(format!("整合包内置服务器地址 = {server}"));
+    }
 
     let mut confidence = 1.0_f32;
     confidence -= missing.len() as f32 * 0.25;
@@ -530,6 +541,8 @@ fn parse_modrinth_pack(
         version: version.to_string(),
         game_version,
         loader,
+        server,
+        server_name,
         files,
         overrides,
         packages: Vec::new(),
@@ -592,6 +605,7 @@ fn read_curseforge_manifest(
 }
 
 fn parse_curseforge_pack(
+    archive: &mut ZipArchive<File>,
     entries: &[ArchiveEntry],
     path: &Path,
     location: &ManifestLocation,
@@ -711,6 +725,7 @@ fn parse_curseforge_pack(
         }
     };
     let overrides = collect_overrides_in(entries, &location.root, &overrides_dir)?;
+    let (server, server_name) = read_pack_server_metadata(archive, entries, &mut warnings);
 
     let name = if manifest.name.trim().is_empty() {
         missing.push("name".to_string());
@@ -749,6 +764,9 @@ fn parse_curseforge_pack(
             overrides.len()
         ));
     }
+    if let Some(server) = &server {
+        evidence.push(format!("整合包内置服务器地址 = {server}"));
+    }
 
     let mut confidence = 0.95_f32 - missing.len() as f32 * 0.1;
     if !warnings.is_empty() {
@@ -761,6 +779,8 @@ fn parse_curseforge_pack(
         version,
         game_version: Some(minecraft_version),
         loader,
+        server,
+        server_name,
         files: Vec::new(),
         overrides,
         packages,
@@ -862,6 +882,7 @@ fn parse_multimc_pack(
         .unwrap_or_else(|| archive_name(path, &location.root));
     let mut warnings = Vec::new();
     let mut missing = vec!["packVersion".to_string()];
+    let (server, server_name) = read_pack_server_metadata(archive, entries, &mut warnings);
     if !has_instance {
         warnings.push("缺少 instance.cfg，可能不是完整的 MultiMC / Prism 实例".to_string());
     }
@@ -886,6 +907,9 @@ fn parse_multimc_pack(
     if let Some(loader) = &loader {
         evidence.push(format!("加载器组件 = {:?} {}", loader.kind, loader.version));
     }
+    if let Some(server) = &server {
+        evidence.push(format!("实例内置服务器地址 = {server}"));
+    }
 
     let mut confidence = 0.9_f32;
     if loader.is_none() {
@@ -904,6 +928,8 @@ fn parse_multimc_pack(
         version: "未标注".to_string(),
         game_version: Some(game_version),
         loader,
+        server,
+        server_name,
         files: Vec::new(),
         overrides: Vec::new(),
         packages: Vec::new(),
@@ -942,6 +968,7 @@ fn parse_complete_zip(
 
     let mut warnings = Vec::new();
     let mut missing = vec!["packVersion".to_string()];
+    let (server, server_name) = read_pack_server_metadata(archive, entries, &mut warnings);
     let (game_version, loader, profile_count, vanilla_confirmed) =
         infer_complete_zip_metadata(archive, entries, index, &layout.root, &mut warnings);
     if game_version.is_none() {
@@ -977,6 +1004,9 @@ fn parse_complete_zip(
     } else if vanilla_confirmed {
         evidence.push("版本清单未声明加载器，按 Vanilla 处理".to_string());
     }
+    if let Some(server) = &server {
+        evidence.push(format!("完整实例内置服务器地址 = {server}"));
+    }
 
     let mut confidence = 0.5_f32;
     if game_version.is_some() {
@@ -1002,6 +1032,8 @@ fn parse_complete_zip(
         version: "未标注".to_string(),
         game_version,
         loader,
+        server,
+        server_name,
         files: Vec::new(),
         overrides: Vec::new(),
         packages: Vec::new(),
@@ -1524,6 +1556,82 @@ fn read_json_entry<T: serde::de::DeserializeOwned>(
     }
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     serde_json::from_slice(bytes).with_context(|| format!("{label} 不是有效的 JSON"))
+}
+
+fn read_pack_server_metadata(
+    archive: &mut ZipArchive<File>,
+    entries: &[ArchiveEntry],
+    warnings: &mut Vec<String>,
+) -> (Option<String>, Option<String>) {
+    let suffix = format!("/{PACK_METADATA_PATH}");
+    let mut candidates = entries
+        .iter()
+        .filter(|entry| {
+            !entry.is_dir && {
+                let lower = entry.name.to_ascii_lowercase();
+                lower == PACK_METADATA_PATH || lower.ends_with(&suffix)
+            }
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return (None, None);
+    }
+    candidates.sort_by_key(|entry| pack_server_metadata_priority(&entry.name));
+    let candidate = candidates[0];
+    if candidates.len() > 1 {
+        warnings.push(format!(
+            "发现 {} 个服务器元数据文件，使用 {}",
+            candidates.len(),
+            candidate.name
+        ));
+    }
+    if candidate.size > MAX_PACK_METADATA_BYTES {
+        warnings.push(format!(
+            "服务器元数据 {} 超过 {} 字节，已忽略",
+            candidate.name, MAX_PACK_METADATA_BYTES
+        ));
+        return (None, None);
+    }
+
+    let metadata: PackServerMetadata = match read_json_entry(
+        archive,
+        &candidate.name,
+        MAX_PACK_METADATA_BYTES,
+        "服务器元数据",
+    ) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            warnings.push(format!("无法读取服务器元数据 {}：{error}", candidate.name));
+            return (None, None);
+        }
+    };
+    if let Err(error) = validate_pack_server_metadata(&metadata) {
+        warnings.push(format!(
+            "服务器元数据 {} 未通过校验：{error}",
+            candidate.name
+        ));
+        return (None, None);
+    }
+
+    let server_name = metadata
+        .name
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    (Some(metadata.server.trim().to_string()), server_name)
+}
+
+fn pack_server_metadata_priority(name: &str) -> (u8, usize) {
+    let lower = name.to_ascii_lowercase();
+    let rank = if lower.ends_with(&format!("/overrides/{PACK_METADATA_PATH}")) {
+        0
+    } else if lower.ends_with(&format!("/client-overrides/{PACK_METADATA_PATH}")) {
+        1
+    } else if lower == PACK_METADATA_PATH {
+        2
+    } else {
+        3
+    };
+    (rank, lower.matches('/').count())
 }
 
 fn read_text_entry(
@@ -2099,6 +2207,9 @@ fn collect_overrides_in(
         if relative.is_empty() {
             continue;
         }
+        if relative.to_ascii_lowercase().starts_with(".mossbridge/") {
+            continue;
+        }
 
         validate_relative_path(relative, "overrides 路径", false)?;
         overrides.push(PackOverride {
@@ -2467,6 +2578,9 @@ fn scan_override_directories(
             if relative.is_empty() {
                 continue;
             }
+            if relative.to_ascii_lowercase().starts_with(".mossbridge/") {
+                continue;
+            }
 
             validate_relative_path(relative, "overrides 路径", false)?;
             if !seen.insert(relative.to_lowercase()) {
@@ -2660,6 +2774,27 @@ where
         "files": [],
         "dependencies": dependencies
     });
+    let server_metadata = options
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|server| !server.is_empty())
+        .map(|server| {
+            let metadata = PackServerMetadata {
+                schema_version: mossbridge_protocol::PACK_METADATA_SCHEMA_VERSION,
+                server: server.to_string(),
+                name: options
+                    .server_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| Some(name.to_string())),
+            };
+            validate_pack_server_metadata(&metadata)?;
+            Ok::<_, anyhow::Error>(metadata)
+        })
+        .transpose()?;
 
     let temporary = destination_absolute.with_extension(format!(
         "mrpack.tmp-{}-{}",
@@ -2679,6 +2814,15 @@ where
             .write_all(&serde_json::to_vec_pretty(&manifest)?)
             .context("写入 Modrinth 清单失败")?;
         writer.write_all(b"\n")?;
+        if let Some(metadata) = &server_metadata {
+            writer
+                .start_file(format!("overrides/{PACK_METADATA_PATH}"), zip_options)
+                .context("创建服务器元数据条目失败")?;
+            writer
+                .write_all(&serde_json::to_vec_pretty(metadata)?)
+                .context("写入服务器元数据失败")?;
+            writer.write_all(b"\n")?;
+        }
 
         for (index, entry) in files.iter().enumerate() {
             progress(PackInstallProgress {
@@ -3170,6 +3314,60 @@ mod tests {
     }
 
     #[test]
+    fn reads_embedded_server_metadata_without_installing_it() {
+        let path = temporary_pack("server-metadata");
+        write_pack(
+            &path,
+            &minimal_manifest(),
+            &[
+                (
+                    "overrides/.mossbridge/server.json",
+                    br#"{"schemaVersion":1,"server":"mc3.rhymc.com:35383","name":"Rhyme MC"}"#,
+                ),
+                ("overrides/config/example.toml", b"enabled = true"),
+            ],
+        );
+
+        let descriptor = inspect_pack(&path).expect("recognize pack");
+        assert_eq!(descriptor.server.as_deref(), Some("mc3.rhymc.com:35383"));
+        assert_eq!(descriptor.server_name.as_deref(), Some("Rhyme MC"));
+        assert_eq!(descriptor.overrides.len(), 1);
+        assert_eq!(descriptor.overrides[0].path, "config/example.toml");
+        assert!(
+            descriptor
+                .evidence
+                .iter()
+                .any(|line| line.contains("mc3.rhymc.com:35383"))
+        );
+
+        fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
+    fn ignores_invalid_embedded_server_metadata_with_a_warning() {
+        let path = temporary_pack("bad-server-metadata");
+        write_pack(
+            &path,
+            &minimal_manifest(),
+            &[(
+                "overrides/.mossbridge/server.json",
+                br#"{"schemaVersion":1,"server":"https://example.com"}"#,
+            )],
+        );
+
+        let descriptor = inspect_pack(&path).expect("recognize pack");
+        assert!(descriptor.server.is_none());
+        assert!(
+            descriptor
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("服务器元数据"))
+        );
+
+        fs::remove_file(path).expect("remove test pack");
+    }
+
+    #[test]
     fn recognizes_pack_wrapped_in_a_single_top_level_directory() {
         let path = temporary_pack("wrapped");
         let file = File::create(&path).expect("create test pack");
@@ -3607,6 +3805,8 @@ mod tests {
                 kind: LoaderKind::NeoForge,
                 version: "21.1.268".to_string(),
             }),
+            server: Some("mc3.rhymc.com:35383".to_string()),
+            server_name: Some("Rhyme MC".to_string()),
             include_user_files: false,
         };
 
@@ -3622,6 +3822,8 @@ mod tests {
             descriptor.loader.expect("loader").kind,
             LoaderKind::NeoForge
         );
+        assert_eq!(descriptor.server.as_deref(), Some("mc3.rhymc.com:35383"));
+        assert_eq!(descriptor.server_name.as_deref(), Some("Rhyme MC"));
         assert_eq!(descriptor.overrides.len(), 2);
 
         let imported_root = temporary_game_root("export-import");
@@ -3630,6 +3832,7 @@ mod tests {
         assert!(imported_root.join("config/example.toml").is_file());
         assert!(!imported_root.join("saves").exists());
         assert!(!imported_root.join("options.txt").exists());
+        assert!(!imported_root.join(".mossbridge").exists());
 
         fs::remove_file(destination).expect("remove exported pack");
         fs::remove_dir_all(game_root).expect("remove export source");
@@ -3662,6 +3865,8 @@ mod tests {
             version: "1.0.0".to_string(),
             game_version: None,
             loader: None,
+            server: None,
+            server_name: None,
             files: vec![
                 super::PackFile {
                     path: "mods/one.jar".to_string(),

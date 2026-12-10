@@ -1,5 +1,6 @@
 mod args;
 mod builder;
+mod pack;
 mod serve;
 
 use anyhow::Result;
@@ -19,6 +20,7 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     match args::parse(std::env::args().skip(1))? {
         Command::Build(options) => builder::build(&options),
+        Command::Pack(options) => pack::build(&options),
         Command::Inspect(root, json) => builder::inspect(&root, json),
         Command::Serve(options) => serve::serve(&options),
         Command::Help => {

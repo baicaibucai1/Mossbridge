@@ -288,6 +288,8 @@ fn pack_export(args: &[String]) -> Result<()> {
         version,
         game_version,
         loader,
+        server: flags.get("server").cloned(),
+        server_name: flags.get("server-name").cloned(),
         include_user_files: flags.contains_key("include-user-files"),
     };
     let report = export_instance_mrpack(&root, &output, &options, |progress| {

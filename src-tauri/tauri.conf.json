@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Mossbridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.mossbridge.launcher",
   "build": {
     "frontendDist": "../dist",
@@ -30,8 +30,17 @@
       "csp": "default-src 'self'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420 http://127.0.0.1:1420"
     }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/baicaibucai1/Mossbridge/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM4NTdERjFBNTI4Nzk4ODMKUldTRG1JZFNHdDlYT1BwcWcvSDJhTjByL3I1cHBvblhROFN1cW1HclRRNlNHL2dXbW1IVU5KZ1YK"
+    }
+  },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "publisher": "Mossbridge",
     "shortDescription": "Minecraft Java 私服启动器",
     "targets": ["nsis"],

@@ -17,6 +17,19 @@ pub struct BuildOptions {
 }
 
 #[derive(Clone, Debug)]
+pub struct PackOptions {
+    pub root: PathBuf,
+    pub out: PathBuf,
+    pub name: String,
+    pub pack_version: String,
+    pub minecraft: String,
+    pub loader_kind: LoaderKind,
+    pub loader_version: String,
+    pub server: String,
+    pub exclude: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ServeOptions {
     pub root: PathBuf,
     pub bind: String,
@@ -28,6 +41,7 @@ pub struct ServeOptions {
 #[derive(Clone, Debug)]
 pub enum Command {
     Build(BuildOptions),
+    Pack(PackOptions),
     Inspect(PathBuf, bool),
     Serve(ServeOptions),
     Help,
@@ -47,10 +61,62 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "build" => parse_build(&arguments[1..]).map(Command::Build),
+        "pack" => parse_pack(&arguments[1..]).map(Command::Pack),
         "inspect" => parse_inspect(&arguments[1..]),
         "serve" => parse_serve(&arguments[1..]).map(Command::Serve),
         other => bail!("unknown command {other:?}; run --help for usage"),
     }
+}
+
+fn parse_pack(arguments: &[String]) -> Result<PackOptions> {
+    let mut root = None;
+    let mut out = None;
+    let mut name = "Mossbridge Pack".to_string();
+    let mut pack_version = None;
+    let mut minecraft = "1.21.1".to_string();
+    let mut loader_kind = LoaderKind::Vanilla;
+    let mut loader_version = String::new();
+    let mut server = None;
+    let mut exclude = Vec::new();
+
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--root" => root = Some(PathBuf::from(value(arguments, &mut index, "--root")?)),
+            "--out" => out = Some(PathBuf::from(value(arguments, &mut index, "--out")?)),
+            "--name" => name = value(arguments, &mut index, "--name")?,
+            "--pack-version" => {
+                pack_version = Some(value(arguments, &mut index, "--pack-version")?)
+            }
+            "--minecraft" => minecraft = value(arguments, &mut index, "--minecraft")?,
+            "--loader-kind" => {
+                loader_kind = parse_loader(value(arguments, &mut index, "--loader-kind")?)?
+            }
+            "--loader-version" => {
+                loader_version = value(arguments, &mut index, "--loader-version")?
+            }
+            "--server" => server = Some(value(arguments, &mut index, "--server")?),
+            "--exclude" => exclude.push(value(arguments, &mut index, "--exclude")?),
+            "-h" | "--help" => {
+                print!("{}", help());
+                std::process::exit(0);
+            }
+            other => bail!("unknown pack option {other:?}"),
+        }
+        index += 1;
+    }
+
+    Ok(PackOptions {
+        root: root.ok_or_else(|| anyhow::anyhow!("--root is required"))?,
+        out: out.ok_or_else(|| anyhow::anyhow!("--out is required"))?,
+        name,
+        pack_version: pack_version.ok_or_else(|| anyhow::anyhow!("--pack-version is required"))?,
+        minecraft,
+        loader_kind,
+        loader_version,
+        server: server.ok_or_else(|| anyhow::anyhow!("--server is required"))?,
+        exclude,
+    })
 }
 
 fn parse_build(arguments: &[String]) -> Result<BuildOptions> {
@@ -211,6 +277,7 @@ pub fn help() -> &'static str {
 
 Usage:
   mossbridge-server build --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]
+  mossbridge-server pack --root <dir> --out <dir> --pack-version <version> --server <host:port> [options]
   mossbridge-server inspect --root <publish-dir> [--json]
   mossbridge-server serve --root <publish-dir> [--bind 0.0.0.0] [--port 35384] [--packs-dir <dir>] [--access-key <key>]
 
@@ -220,6 +287,13 @@ Build options:
   --loader-kind <kind>          vanilla, fabric, quilt, forge, or neoforge
   --loader-version <version>    Loader version
   --links <file.json>           Map client paths to external HTTP(S) URLs
+  --exclude <glob>              Exclude additional files; repeatable
+
+Pack options:
+  --name <name>                 Instance display name
+  --minecraft <version>         Minecraft version, default 1.21.1
+  --loader-kind <kind>          vanilla, fabric, quilt, forge, or neoforge
+  --loader-version <version>    Loader version
   --exclude <glob>              Exclude additional files; repeatable
 
 Serve options:

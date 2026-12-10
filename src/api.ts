@@ -158,6 +158,8 @@ export interface PackInspection {
   version: string;
   gameVersion: string | null;
   loader: PackLoader | null;
+  server: string | null;
+  serverName: string | null;
   fileCount: number;
   clientFileCount: number;
   hashedFileCount: number;
@@ -208,11 +210,12 @@ export interface ExportInstanceRequest {
 export interface ServerPackDownload {
   path: string;
   inspection: PackInspection;
+  server: string | null;
 }
 
 export interface InstallPackInstanceRequest {
   name: string;
-  server: string;
+  server?: string | null;
   packPath: string;
 }
 

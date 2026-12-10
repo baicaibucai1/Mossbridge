@@ -14,6 +14,9 @@ pub const MAX_URL_BYTES: usize = 8 * 1024;
 pub const MAX_CLIENT_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const MAX_CLIENT_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const MAX_PACK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const PACK_METADATA_SCHEMA_VERSION: u32 = 1;
+pub const PACK_METADATA_PATH: &str = ".mossbridge/server.json";
+pub const MAX_PACK_METADATA_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +96,66 @@ pub struct PackCatalogEntry {
     pub size: u64,
     pub sha256: String,
     pub download_url: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackServerMetadata {
+    pub schema_version: u32,
+    pub server: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub fn validate_pack_server_metadata(metadata: &PackServerMetadata) -> Result<()> {
+    if metadata.schema_version != PACK_METADATA_SCHEMA_VERSION {
+        bail!(
+            "unsupported pack server metadata schema version {}",
+            metadata.schema_version
+        );
+    }
+    validate_server_address(&metadata.server)?;
+    if let Some(name) = &metadata.name {
+        if name.trim().is_empty() {
+            bail!("pack server name is empty");
+        }
+        if name.len() > 200 {
+            bail!("pack server name is too long");
+        }
+        if name
+            .chars()
+            .any(|character| character.is_control() || character == '\u{7f}')
+        {
+            bail!("pack server name contains control characters");
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_server_address(value: &str) -> Result<()> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(char::is_control) {
+        bail!("server address is empty or contains control characters");
+    }
+    if value.len() > 255 {
+        bail!("server address is too long");
+    }
+    if value.chars().any(char::is_whitespace) || value.contains('@') {
+        bail!("invalid server address: {value}");
+    }
+    let url = Url::parse(&format!("tcp://{value}"))
+        .with_context(|| format!("invalid server address: {value}"))?;
+    if url.host_str().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        bail!("invalid server address: {value}");
+    }
+    if url.port() == Some(0) {
+        bail!("server port must not be 0");
+    }
+    Ok(())
 }
 
 pub fn validate_manifest(manifest: &ServerManifest, manifest_url: &str) -> Result<()> {

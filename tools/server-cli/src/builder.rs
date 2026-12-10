@@ -12,7 +12,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use url::Url;
 
 const MANIFEST_NAME: &str = "manifest.json";
 const MAX_LINKS_BYTES: u64 = 1024 * 1024;
@@ -42,11 +41,11 @@ const IGNORED_FILES: &[&str] = &[
 ];
 
 #[derive(Clone, Debug)]
-struct CollectedFile {
-    relative: String,
-    source: PathBuf,
-    size: u64,
-    sha256: String,
+pub(crate) struct CollectedFile {
+    pub(crate) relative: String,
+    pub(crate) source: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
 }
 
 pub fn build(options: &BuildOptions) -> Result<()> {
@@ -195,7 +194,7 @@ pub fn inspect(root: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn collect_files(root: &Path, patterns: &[String]) -> Result<Vec<CollectedFile>> {
+pub(crate) fn collect_files(root: &Path, patterns: &[String]) -> Result<Vec<CollectedFile>> {
     let mut collected = Vec::new();
     walk_directory(root, root, patterns, &mut collected)?;
     collected.sort_by_key(|file| file.relative.to_lowercase());
@@ -426,7 +425,7 @@ fn write_manifest(output_root: &Path, manifest: &ServerManifest) -> Result<()> {
     result
 }
 
-fn validate_metadata(label: &str, value: &str, maximum_bytes: usize) -> Result<String> {
+pub(crate) fn validate_metadata(label: &str, value: &str, maximum_bytes: usize) -> Result<String> {
     let value = value.trim();
     if value.is_empty() {
         bail!("{label} must not be empty");
@@ -443,7 +442,11 @@ fn validate_metadata(label: &str, value: &str, maximum_bytes: usize) -> Result<S
     Ok(value.to_string())
 }
 
-fn validate_optional_metadata(label: &str, value: &str, maximum_bytes: usize) -> Result<String> {
+pub(crate) fn validate_optional_metadata(
+    label: &str,
+    value: &str,
+    maximum_bytes: usize,
+) -> Result<String> {
     let value = value.trim();
     if value.is_empty() {
         return Ok(String::new());
@@ -451,26 +454,9 @@ fn validate_optional_metadata(label: &str, value: &str, maximum_bytes: usize) ->
     validate_metadata(label, value, maximum_bytes)
 }
 
-fn validate_server_address(value: &str) -> Result<String> {
+pub(crate) fn validate_server_address(value: &str) -> Result<String> {
     let value = value.trim();
-    if value.is_empty() || value.chars().any(char::is_control) {
-        bail!("server address is empty or contains control characters");
-    }
-    if value.chars().any(char::is_whitespace) || value.contains('@') {
-        bail!("invalid server address: {value}");
-    }
-    let url = Url::parse(&format!("tcp://{value}"))
-        .with_context(|| format!("invalid server address: {value}"))?;
-    if url.host_str().is_none()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !matches!(url.path(), "" | "/")
-    {
-        bail!("invalid server address: {value}");
-    }
-    if url.port() == Some(0) {
-        bail!("server port must not be 0");
-    }
+    mossbridge_protocol::validate_server_address(value)?;
     Ok(value.to_string())
 }
 

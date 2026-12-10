@@ -207,6 +207,58 @@ input:focus-visible {
   align-items: stretch;
 }
 
+.update-banner {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 16px;
+  border: 1px solid #cfe2d2;
+  border-radius: 14px;
+  background:
+    linear-gradient(135deg, rgba(226, 243, 224, 0.7), transparent 56%),
+    #ffffff;
+  box-shadow: 0 8px 24px rgba(31, 68, 42, 0.06);
+}
+
+.update-banner.update-error {
+  border-color: #efd0cc;
+  background:
+    linear-gradient(135deg, rgba(252, 232, 229, 0.7), transparent 56%),
+    #ffffff;
+}
+
+.update-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.update-copy strong {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.update-copy span {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.update-banner.update-error .update-copy span {
+  color: var(--danger);
+}
+
+.update-action {
+  height: 34px;
+  padding: 0 14px;
+  flex: 0 0 auto;
+  font-size: 11.5px;
+}
+
 .panel {
   position: relative;
   overflow: hidden;
@@ -2055,6 +2107,13 @@ input:focus-visible {
   opacity: 0.58;
 }
 
+.instance-create-grid .field-hint {
+  color: var(--accent-strong, #226b3a);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
 .instance-remote,
 .instance-local,
 .instance-export {
@@ -2926,6 +2985,53 @@ input:focus-visible {
   color: var(--accent-strong);
   font-size: 10.5px;
   line-height: 1.45;
+}
+
+.settings-update-row {
+  display: flex;
+  margin-top: 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.settings-update-row > div {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.settings-update-row strong {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.settings-update-row small {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.settings-update-row .button {
+  height: 34px;
+  padding: 0 13px;
+  flex: 0 0 auto;
+  font-size: 11.5px;
+}
+
+.settings-update-message {
+  display: block;
+  margin-top: 8px;
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.settings-update-message.is-error {
+  color: var(--danger);
 }
 
 .settings-range {

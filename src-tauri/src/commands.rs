@@ -97,6 +97,8 @@ pub struct PackInspection {
     version: String,
     game_version: Option<String>,
     loader: Option<LoaderRef>,
+    pub(crate) server: Option<String>,
+    pub(crate) server_name: Option<String>,
     file_count: usize,
     client_file_count: usize,
     hashed_file_count: usize,
@@ -276,10 +278,12 @@ pub async fn export_instance_pack(
             .unwrap_or_default()
     );
     let options = PackExportOptions {
+        server_name: Some(instance.name.clone()),
         name: instance.name,
         version,
         game_version,
         loader: instance.loader,
+        server: Some(instance.server),
         include_user_files: request.include_user_files,
     };
     let app_for_task = app.clone();
@@ -407,6 +411,8 @@ pub(crate) fn inspect_pack_for_display(path: &std::path::Path) -> anyhow::Result
         version: descriptor.version,
         game_version: descriptor.game_version,
         loader: descriptor.loader,
+        server: descriptor.server,
+        server_name: descriptor.server_name,
         file_count,
         client_file_count,
         hashed_file_count,

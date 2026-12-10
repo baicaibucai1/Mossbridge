@@ -9,6 +9,9 @@ import {
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getVersion } from "@tauri-apps/api/app";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import {
   applyServerSync,
   checkServerSync,
@@ -231,6 +234,14 @@ function phaseFromStage(stage: StageKind): GamePhase | null {
   return null;
 }
 
+type UpdateStatus =
+  | "idle"
+  | "checking"
+  | "available"
+  | "current"
+  | "installing"
+  | "error";
+
 export default function App() {
   const tauriRuntime = isTauriRuntime();
   const nextActivityId = useRef(1);
@@ -245,6 +256,11 @@ export default function App() {
     null,
   );
   const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [appVersion, setAppVersion] = useState("0.1.1");
+  const [updateInfo, setUpdateInfo] = useState<Update | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
   const [busy, setBusy] = useState<BusyState>(null);
   const [phase, setPhase] = useState<GamePhase>("idle");
@@ -303,6 +319,69 @@ export default function App() {
     () => setSettingsDialogOpen(false),
     [],
   );
+
+  const checkUpdates = useCallback(
+    async (manual: boolean) => {
+      if (!tauriRuntime) {
+        return;
+      }
+      if (manual) {
+        setUpdateStatus("checking");
+        setUpdateMessage(null);
+      }
+      try {
+        const update = await checkForUpdate();
+        if (update) {
+          setUpdateInfo(update);
+          setUpdateStatus("available");
+          setUpdateDismissed(false);
+          setUpdateMessage(null);
+        } else {
+          setUpdateInfo(null);
+          setUpdateStatus(manual ? "current" : "idle");
+          if (manual) {
+            setUpdateMessage("当前已是最新版本");
+          }
+        }
+      } catch (reason) {
+        if (manual) {
+          setUpdateStatus("error");
+          setUpdateMessage(errorMessage(reason));
+        } else {
+          console.warn("自动检查更新失败", reason);
+        }
+      }
+    },
+    [tauriRuntime],
+  );
+
+  const installUpdate = useCallback(async () => {
+    if (!updateInfo || updateStatus === "installing") {
+      return;
+    }
+    setUpdateStatus("installing");
+    setUpdateMessage("正在下载并安装更新，完成后启动器会自动重启…");
+    try {
+      await updateInfo.downloadAndInstall();
+      await relaunch();
+    } catch (reason) {
+      setUpdateStatus("error");
+      setUpdateMessage(errorMessage(reason));
+    }
+  }, [updateInfo, updateStatus]);
+
+  useEffect(() => {
+    if (!tauriRuntime) {
+      return;
+    }
+    void getVersion()
+      .then(setAppVersion)
+      .catch(() => undefined);
+    const timer = window.setTimeout(() => {
+      void checkUpdates(false);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [checkUpdates, tauriRuntime]);
 
   const pushActivity = useCallback(
     (stage: StageKind, message: string, level: StageLevel = "info") => {
@@ -1096,6 +1175,37 @@ export default function App() {
       </header>
 
       <main className="dashboard" aria-busy={busy !== null}>
+        {updateInfo && !updateDismissed && (
+          <div className={`update-banner update-${updateStatus}`} role="status">
+            <div className="update-copy">
+              <strong>Mossbridge {updateInfo.version} 已发布</strong>
+              <span>
+                {updateStatus === "installing"
+                  ? updateMessage ?? "正在下载并安装更新…"
+                  : updateStatus === "error"
+                    ? updateMessage ?? "更新失败，请稍后重试"
+                    : "安装后会保留实例、账户和游戏文件。"}
+              </span>
+            </div>
+            <button
+              className="button button-primary update-action"
+              type="button"
+              disabled={updateStatus === "installing"}
+              onClick={() => void installUpdate()}
+            >
+              {updateStatus === "installing" ? <Spinner /> : null}
+              {updateStatus === "installing" ? "正在更新" : "立即更新"}
+            </button>
+            <button
+              className="text-button"
+              type="button"
+              disabled={updateStatus === "installing"}
+              onClick={() => setUpdateDismissed(true)}
+            >
+              稍后
+            </button>
+          </div>
+        )}
         <section className="panel hero-panel">
           <div className="hero-copy">
             <div className="eyebrow">
@@ -1624,6 +1734,12 @@ export default function App() {
           javaInstallLocked={busy !== null || instanceBusy || phase !== "idle"}
           javaInstallMessage={javaInstallMessage}
           javaInstallError={javaInstallError}
+          appVersion={appVersion}
+          hasUpdate={Boolean(updateInfo)}
+          updateStatus={updateStatus}
+          updateMessage={updateMessage}
+          onCheckUpdate={() => void checkUpdates(true)}
+          onInstallUpdate={() => void installUpdate()}
           onInstallJava={handleInstallJava}
           onCurseForgeKeyChanged={(configured) =>
             setStatus((current) =>
@@ -1816,7 +1932,13 @@ function SettingsDialog({
   javaInstallLocked,
   javaInstallMessage,
   javaInstallError,
+  appVersion,
+  hasUpdate,
+  updateStatus,
+  updateMessage,
   onInstallJava,
+  onCheckUpdate,
+  onInstallUpdate,
   onCurseForgeKeyChanged,
   onChange,
   onClose,
@@ -1829,7 +1951,13 @@ function SettingsDialog({
   javaInstallLocked: boolean;
   javaInstallMessage: string | null;
   javaInstallError: string | null;
+  appVersion: string;
+  hasUpdate: boolean;
+  updateStatus: UpdateStatus;
+  updateMessage: string | null;
   onInstallJava: () => Promise<boolean>;
+  onCheckUpdate: () => void;
+  onInstallUpdate: () => void;
   onCurseForgeKeyChanged: (configured: boolean) => void;
   onChange: (patch: Partial<Settings>) => void;
   onClose: () => void;
@@ -2073,6 +2201,54 @@ function SettingsDialog({
                 </span>
               )}
             </div>
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-section-heading">
+              <h3>启动器更新</h3>
+              <span>v{appVersion}</span>
+            </div>
+            <div className="settings-update-row">
+              <div>
+                <strong>
+                  {hasUpdate
+                    ? "发现新版本"
+                    : updateStatus === "current"
+                      ? "已是最新版本"
+                      : "自动检查已开启"}
+                </strong>
+                <small>
+                  更新从 GitHub Releases 下载并校验签名，不会影响实例、账户和游戏文件。
+                </small>
+              </div>
+              <button
+                className="button button-secondary"
+                type="button"
+                disabled={
+                  updateStatus === "checking" || updateStatus === "installing"
+                }
+                onClick={hasUpdate ? onInstallUpdate : onCheckUpdate}
+              >
+                {updateStatus === "checking" ? <Spinner /> : null}
+                {updateStatus === "installing"
+                  ? "正在更新"
+                  : hasUpdate
+                    ? "安装更新"
+                    : updateStatus === "checking"
+                      ? "检查中"
+                      : "检查更新"}
+              </button>
+            </div>
+            {updateMessage && (
+              <span
+                className={`settings-update-message${
+                  updateStatus === "error" ? " is-error" : ""
+                }`}
+                role="status"
+              >
+                {updateMessage}
+              </span>
+            )}
           </section>
 
           <section className="settings-section">
@@ -2333,6 +2509,9 @@ function InstanceDialog({
   const curseforgeBlocked =
     selectedPack?.inspection.format === "curseForge" &&
     !curseforgeKeyConfigured;
+  const embeddedServer = selectedPack?.inspection.server?.trim() ?? "";
+  const effectiveServer =
+    server.trim() || embeddedServer || catalog?.server?.trim() || "";
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -2365,7 +2544,9 @@ function InstanceDialog({
         setSelectedPack({ path, inspection });
         setName((current) => (current.trim() ? current : inspection.name));
         setServer((current) =>
-          current.trim() ? current : (catalog?.server ?? ""),
+          current.trim()
+            ? current
+            : (inspection.server ?? catalog?.server ?? ""),
         );
       } catch (reason) {
         setLocalError(errorMessage(reason));
@@ -2483,7 +2664,12 @@ function InstanceDialog({
         current.trim() ? current : downloaded.inspection.name,
       );
       setServer((current) =>
-        current.trim() ? current : (catalog?.server ?? ""),
+        current.trim()
+          ? current
+          : (downloaded.server ??
+            downloaded.inspection.server ??
+            catalog?.server ??
+            ""),
       );
     } catch (reason) {
       setLocalError(serverPackErrorMessage(reason));
@@ -2494,7 +2680,7 @@ function InstanceDialog({
 
   const handleCreateBlank = () => {
     const trimmedName = name.trim();
-    const trimmedServer = server.trim();
+    const trimmedServer = effectiveServer;
     if (!localActionBusy && trimmedName && trimmedServer) {
       setLocalError(null);
       void onCreate(trimmedName, trimmedServer);
@@ -2503,7 +2689,7 @@ function InstanceDialog({
 
   const handleInstall = async () => {
     const trimmedName = name.trim();
-    const trimmedServer = server.trim();
+    const trimmedServer = effectiveServer;
     if (
       localActionBusy ||
       !selectedPack ||
@@ -2726,6 +2912,11 @@ function InstanceDialog({
                 disabled={locked}
                 onChange={(event) => setServer(event.target.value)}
               />
+              {embeddedServer && (
+                <small className="field-hint">
+                  已从整合包读取服务器地址：{embeddedServer}
+                </small>
+              )}
             </label>
           </div>
 
@@ -2900,6 +3091,9 @@ function InstanceDialog({
                   <span>{selectedPack.inspection.packageCount} 个文件引用</span>
                 )}
                 <span>{selectedPack.inspection.overrideCount} 个覆盖文件</span>
+                {(embeddedServer || catalog?.server) && (
+                  <span>服务器 {embeddedServer || catalog?.server}</span>
+                )}
               </div>
               {!selectedPack.inspection.installSupported && (
                 <div className="selected-pack-blocked">
@@ -2931,7 +3125,7 @@ function InstanceDialog({
                 !selectedPack.inspection.installSupported ||
                 curseforgeBlocked ||
                 !name.trim() ||
-                !server.trim()
+                !effectiveServer
               }
               onClick={() => void handleInstall()}
             >
@@ -3139,6 +3333,16 @@ function PackDialog({
             value={inspection.gameVersion ?? "未声明"}
           />
           <PackMetric label="加载器" value={loader} />
+          {inspection.server && (
+            <PackMetric
+              label="服务器"
+              value={
+                inspection.serverName
+                  ? `${inspection.server} · ${inspection.serverName}`
+                  : inspection.server
+              }
+            />
+          )}
           {isModrinth && (
             <>
               <PackMetric

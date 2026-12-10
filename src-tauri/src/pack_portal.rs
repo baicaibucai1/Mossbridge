@@ -28,13 +28,15 @@ static DOWNLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct ServerPackDownload {
     path: String,
     inspection: PackInspection,
+    server: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallPackInstanceRequest {
     name: String,
-    server: String,
+    #[serde(default)]
+    server: Option<String>,
     pack_path: String,
 }
 
@@ -68,13 +70,15 @@ pub async fn install_pack_instance(
     request: InstallPackInstanceRequest,
 ) -> Result<InstanceView, String> {
     let name = request.name.trim();
-    let server = request.server.trim();
+    let requested_server = request
+        .server
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
     let pack_path = PathBuf::from(request.pack_path.trim());
     if name.is_empty() {
         return Err("实例名称为空".to_string());
-    }
-    if server.is_empty() {
-        return Err("服务器地址为空".to_string());
     }
     if pack_path.as_os_str().is_empty() {
         return Err("整合包路径为空".to_string());
@@ -92,6 +96,14 @@ pub async fn install_pack_instance(
     if let Some(reason) = pack_install_blocker(&descriptor) {
         return Err(reason);
     }
+    let server = if requested_server.is_empty() {
+        descriptor.server.clone()
+    } else {
+        Some(requested_server)
+    }
+    .ok_or_else(|| "整合包没有携带服务器地址，请手动填写".to_string())?;
+    launcher_core::parse_server_address(&server)
+        .map_err(|error| format!("服务器地址无效：{server}（{error}）"))?;
     let install_options = if descriptor.format == PackFormat::CurseForge {
         let api_key = configured_curseforge_api_key()
             .map_err(|error| format!("读取 CurseForge API key 失败: {error:#}"))?
@@ -119,7 +131,7 @@ pub async fn install_pack_instance(
     };
     let created = match state.create_instance(&CreateInstanceRequest {
         name: name.to_string(),
-        server: server.to_string(),
+        server: server.clone(),
         minecraft_version: descriptor.game_version.clone(),
         loader: descriptor.loader.clone(),
     }) {
@@ -260,9 +272,11 @@ fn download_pack(base_url: &str, access_key: &str, pack_id: &str) -> Result<Serv
     if destination.is_file() && file_matches(&destination, pack.size, &pack.sha256).unwrap_or(false)
     {
         let inspection = inspect_pack_for_display(&destination)?;
+        let server = catalog.server.clone().or(inspection.server.clone());
         return Ok(ServerPackDownload {
             path: destination.to_string_lossy().into_owned(),
             inspection,
+            server,
         });
     }
 
@@ -329,9 +343,11 @@ fn download_pack(base_url: &str, access_key: &str, pack_id: &str) -> Result<Serv
         .with_context(|| format!("保存整合包到 {}", destination.display()))?;
 
     let inspection = inspect_pack_for_display(&destination)?;
+    let server = catalog.server.clone().or(inspection.server.clone());
     Ok(ServerPackDownload {
         path: destination.to_string_lossy().into_owned(),
         inspection,
+        server,
     })
 }
 

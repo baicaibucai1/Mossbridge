@@ -169,6 +169,34 @@ http://<server>:35384/healthz
 
 `--server` 是必填项。`--name`、`--pack-version`、`--minecraft`、加载器版本和外部 URL 都有长度与字符校验；发布前失败会直接退出，不会留下半份输出目录。
 
+## 生成整合包
+
+`pack` 从客户端目录生成 `.mrpack`，并把服务器地址写入 `overrides/.mossbridge/server.json`：
+
+```powershell
+target\release\mossbridge-server.exe pack `
+  --root D:\MossbridgeClient `
+  --out D:\MossbridgePacks `
+  --name "Rhyme MC" `
+  --pack-version 1.5.1 `
+  --minecraft 1.21.1 `
+  --loader-kind neoforge `
+  --loader-version 21.1.268 `
+  --server mc3.rhymc.com:35383
+```
+
+输出文件为 `<输出目录>/mossbridge-<名称>-<版本>.mrpack`，其中 `files` 为空，客户端文件全部放在 `overrides/`。元数据格式为：
+
+```json
+{
+  "schemaVersion": 1,
+  "server": "mc3.rhymc.com:35383",
+  "name": "Rhyme MC"
+}
+```
+
+客户端识别后会自动使用该地址创建实例；安装时 `.mossbridge/` 会被排除，不会写入游戏目录。与 `build` 共用同一套排除规则：存档、日志、截图、`options.txt`、`servers.dat` 和启动器账号文件不会被打包。`pack` 的输出目录必须在源目录之外。
+
 默认服务是 HTTP，适合内网或临时联调。公网部署应在前面加 Nginx/Caddy HTTPS 反向代理；当前清单还没有签名。
 
 ## 测试

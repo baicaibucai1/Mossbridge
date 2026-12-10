@@ -34,6 +34,8 @@
   - CurseForge 通过官方批量 API 解析文件，要求个人 API key；安装前校验 projectID/fileID、文件名、大小、SHA-1 与下载 URL
   - 完整实例 ZIP 会跳过运行库、资源、日志、存档、个人设置和账号文件；缺少 Minecraft 版本或 mods 无法识别加载器时阻止安装
   - 安装写入使用事务日志，覆盖先备份、失败逆序恢复；启动安装任务时自动恢复中断事务
+  - 服务端 CLI `pack` 可从客户端目录生成带 `overrides/.mossbridge/server.json` 的 `.mrpack`；客户端识别后自动填入服务器地址，安装时排除该元数据目录
+  - 从服务端整合包目录下载时使用目录响应的 `server` 字段作为回退，已在真实服务器上验证 Bearer 鉴权、下载和 SHA-256
   - CLI：`target\debug\launcher-cli.exe pack inspect <file.mrpack|zip>`
   - CLI 安装：`target\debug\launcher-cli.exe pack install <file.mrpack|zip> --root <dir>`
   - 导出：`target\debug\launcher-cli.exe pack export --root <game-dir> --output <file.mrpack>`
@@ -58,12 +60,16 @@
   - `launcher://stage`、`launcher://exited` 与 `launcher://java-install` 事件已接通
   - 已生成 Windows NSIS 安装包
   - 尚未使用 `tauri-specta` 生成类型，当前手写 TypeScript 契约
+- S7 自动更新：完成基础配置（2026-12-10）
+  - 接入 Tauri updater 与 process 插件，启动后自动检查，设置页可手动检查并安装
+  - 更新端点指向 GitHub Releases 的 `latest.json`，安装包使用 minisign 签名；公钥写配置，私钥只保留在发布机
+  - NSIS 构建已生成 `Mossbridge_0.1.1_x64-setup.exe` 与 `.sig`
 - 已知边界：
   - 微软登录代码已完成，但尚缺 Azure client ID 的真实账号验证
   - 重复启动仍会重新遍历 assets 做校验，S1 阶段接受该开销
   - 当前桌面端已支持独立实例目录；版本、运行库和资源文件仍共用
   - 安装版不会打包完整 JRE，首次使用按需下载到共享 Java 目录
-- 下一步：联调 S4 微软登录；其余计划项（CurseForge、完整 ZIP、Forge/Fabric/Quilt、导出和安装回滚）已完成
+- 下一步：联调 S4 微软登录；其余计划项（CurseForge、完整 ZIP、Forge/Fabric/Quilt、导出、安装回滚、整合包内置服务器地址和自动更新）已完成
 
 ## 1. 为什么先做 Spike
 
@@ -223,7 +229,6 @@ Spike 通过的最低标准：
 
 - 完整 UI 设计
 - 多实例管理
-- 自动更新器
 - 安卓
 - 模组市场
 - 全套错误提示

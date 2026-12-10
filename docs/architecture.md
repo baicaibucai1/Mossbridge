@@ -1,7 +1,7 @@
 # Mossbridge 架构与 V1 范围
 
 - 状态：已接受，进入实现（2026-12-08）
-- 最后更新：2026-12-09
+- 最后更新：2026-12-10
 - 适用版本：V1（Windows）
 - 变更规则：关键决策变更时，同步更新本文档的“决策记录”，不要在实现中静默改变方向。
 - 产品名：Mossbridge
@@ -620,7 +620,10 @@ Forge installer 不属于普通包体，必须单独走受控安装流程。
 
 ### 12.2 启动器更新
 
-- 使用 Tauri updater + 签名 manifest。
+- 已接入 Tauri updater 与 process 插件，更新端点为 `https://github.com/baicaibucai1/Mossbridge/releases/latest/download/latest.json`。
+- 安装包使用 minisign 签名；公钥写入 `src-tauri/tauri.conf.json`，私钥只保存在发布机，不进入仓库。
+- 发布时必须上传安装包、`.sig` 签名和 `latest.json`；`latest.json` 的 `platforms.windows-x86_64.url` 指向 NSIS 安装包。
+- 启动后自动检查更新，设置页提供手动检查和安装入口；安装完成后调用 `relaunch` 重启启动器。
 - Windows 代码签名证书不是 V1 硬要求，但公开分发前建议配置。
 - 便携版可以手动下载覆盖；安装版不要自替换正在运行的 exe。
 
@@ -638,6 +641,7 @@ Forge installer 不属于普通包体，必须单独走受控安装流程。
 - 需要包含存档/设置时，必须由用户明确勾选。
 - 导出前校验：无绝对路径、无重复路径、无敏感信息、无未授权再分发文件。
 - `.mrpack` 导出已实现：当前将实例内容写入 `overrides/`、`files` 为空，生成可被本启动器重新识别和安装的包；导出目标不能位于实例目录内部。
+- `.mrpack` 可以在 `overrides/.mossbridge/server.json` 携带服务器地址和显示名；服务端 CLI `pack` 命令会自动写入，客户端识别后自动填入实例，安装时不会把 `.mossbridge/` 写入游戏目录。
 - CurseForge 导出暂不做。
 
 ## 13. 许可证与 clean-room

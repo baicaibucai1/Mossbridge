@@ -1,6 +1,6 @@
 [package]
 name = "mossbridge-app"
-version = "0.1.0"
+version = "0.1.1"
 description = "Private Minecraft Java server launcher"
 authors = ["Mossbridge contributors"]
 license = "MIT"
@@ -28,4 +28,6 @@ sha2.workspace = true
 tauri = { version = "2.13.0", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-log = "2"
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
 url.workspace = true

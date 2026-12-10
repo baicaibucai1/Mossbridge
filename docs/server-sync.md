@@ -3,7 +3,7 @@
 - 状态：已实现客户端探测、清单校验、本地差异检查与服务端发布 CLI
 - 适用版本：Windows V1
 - 清单版本：`schemaVersion: 1`
-- 最后更新：2026-12-09
+- 最后更新：2026-12-10
 
 ## 1. 目标
 
@@ -228,6 +228,30 @@ Authorization: Bearer <访问密钥>
 - 服务端只发布 `--packs-dir` 顶层的普通 `.mrpack` 文件，符号链接会被忽略。
 - `--packs-dir` 必须位于发布目录之外；静态路由只公开清单、内容寻址文件和 well-known 清单，避免绕过 Bearer 鉴权读取整合包。
 
+### 7.1 整合包携带服务器地址
+
+服务端 CLI 的 `pack` 命令会生成带 `overrides/.mossbridge/server.json` 的 `.mrpack`：
+
+```json
+{
+  "schemaVersion": 1,
+  "server": "mc3.rhymc.com:35383",
+  "name": "Rhyme MC"
+}
+```
+
+客户端识别整合包时会读取并校验该文件，把地址和名称展示在识别结果中，并在创建实例时自动填入服务器地址，无需用户再次输入。来自 `/v1/packs` 的下载还会使用目录响应的 `server` 字段作为回退，因此没有内嵌元数据的标准 `.mrpack` 也能从受支持的服务器自动获得地址。
+
+`.mossbridge/` 不会被安装到游戏目录；它只用于整合包识别和实例配置。服务端生成示例：
+
+```powershell
+mossbridge-server pack `
+  --root D:\MossbridgeClient `
+  --out D:\MossbridgePacks `
+  --pack-version 1.5.1 `
+  --server mc3.rhymc.com:35383
+```
+
 完整参数见 [`tools/server-cli/README.md`](../tools/server-cli/README.md)。
 
 ## 8. 当前边界
@@ -235,5 +259,4 @@ Authorization: Bearer <访问密钥>
 - 还没有清单签名；HTTPS 和“服务器地址必须匹配”是当前主要信任边界。
 - 当前只更新清单列出的文件，不删除清单之外的额外文件。
 - 若更新服务使用 HTTP，启动器会显示明文传输警告。
-- 清单声明的 Minecraft 和加载器版本会被解析并展示，但加载器安装流水线仍按独立里程碑推进。
 - HTTP 原型适合内网或临时联调，不应作为长期公网方案。
