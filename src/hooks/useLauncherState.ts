@@ -194,7 +194,7 @@ export function useLauncherState(): LauncherController {
     null,
   );
   const [settings, setSettings] = useState<Settings>(loadSettings);
-  const [appVersion, setAppVersion] = useState("0.1.2");
+  const [appVersion, setAppVersion] = useState("0.1.3");
   const [updateInfo, setUpdateInfo] = useState<Update | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);

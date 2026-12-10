@@ -324,7 +324,7 @@ interface LauncherEventHandlers {
 }
 
 const demoStatus: LauncherStatus = {
-  launcherVersion: "0.1.2",
+  launcherVersion: "0.1.3",
   dataRoot: "浏览器预览模式",
   installRoot: "浏览器预览模式",
   instanceId: "default",

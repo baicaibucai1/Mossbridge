@@ -10,7 +10,7 @@
 - 首个启动目标：Minecraft 1.21.1（Java 21）
 - 产品性质：非盈利、朋友私服使用
 - 当前能力：一体式无边框窗口、多服务器实例隔离与切换、服务器状态、Mossbridge 服务器托管账户与皮肤预览、微软设备码登录与安全凭据存储、Java 21 检测与 Temurin JRE 自动安装、NeoForge / Forge / Fabric / Quilt 运行时安装、客户端文件事务化安装与失败回滚、Modrinth `.mrpack` / CurseForge / 完整实例 ZIP 导入、MultiMC 识别、实例导出 `.mrpack`、服务端整合包目录与 Bearer 鉴权、整合包内置服务器地址、Tauri 签名自动更新、Mossbridge 客户端同步探测与服务端发布 CLI、NeoForge 登录桥接、启动后直接进入服务器、启动状态与日志事件、离线用户名启动
-- 安装包：`target/release/bundle/nsis/Mossbridge_0.1.2_x64-setup.exe`
+- 安装包：`target/release/bundle/nsis/Mossbridge_0.1.3_x64-setup.exe`
 - 最后更新：2026-12-10
 
 ## 产品原则

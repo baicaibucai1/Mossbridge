@@ -111,6 +111,11 @@ export default function App() {
       </aside>
 
       <div className="app-body">
+        <div
+          className="window-drag-bar"
+          data-tauri-drag-region
+          aria-hidden="true"
+        />
         <main className="app-main" ref={mainRef} aria-busy={busy !== null}>
           {controller.updateInfo && !controller.updateDismissed ? (
             <UpdateBanner
