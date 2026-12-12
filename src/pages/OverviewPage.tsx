@@ -1,632 +1,195 @@
-import type { FormEvent } from "react";
+import { useEffect, useState } from "react";
 import type { LauncherController } from "../hooks/useLauncherState";
-import { STAGE_LABELS } from "../hooks/useLauncherState";
-import {
-  formatBytes,
-  formatMemoryMb,
-  LOADER_LABELS,
-  shortPath,
-} from "../lib/format";
-import {
-  recommendedMemoryRangeMb,
-  resolveMemoryMb,
-} from "../lib/settings";
-import {
-  ActivityIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
-  DownloadIcon,
-  FolderIcon,
-  GlobeIcon,
-  JavaIcon,
-  MemoryIcon,
-  PlayIcon,
-  RefreshIcon,
-  TerminalIcon,
-} from "../components/Icons";
-import {
-  EmptyState,
-  KeyValueList,
-  Notice,
-  SectionCard,
-  Skeleton,
-  StatusBadge,
-  type Tone,
-} from "../components/Primitives";
-import { JavaInstallProgressView } from "../components/JavaInstallProgress";
-import { Spinner } from "../components/Icons";
 import type { PageId } from "../types";
+import { formatMemoryMb, LOADER_LABELS } from "../lib/format";
+import { resolveMemoryMb } from "../lib/settings";
+import {
+  CheckIcon, ChevronDownIcon, DownloadIcon, InfoIcon, PackageIcon,
+  PlayIcon, PlayersIcon, RefreshIcon, SignalIcon, Spinner,
+} from "../components/Icons";
+import { Field, KeyValueList, Modal, Notice } from "../components/Primitives";
+import { LaunchNotices } from "../components/LaunchNotices";
+import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
+import { WorldPostcard } from "../components/WorldPostcard";
 
-function serverTone(phase: LauncherController["serverStatus"]["phase"]): Tone {
-  switch (phase) {
-    case "online":
-      return "success";
-    case "offline":
-      return "danger";
-    case "loading":
-      return "info";
-    default:
-      return "neutral";
-  }
-}
+const previewStats = [
+  { onlinePlayers: 7, maxPlayers: 20, latencyMs: 32 },
+  { onlinePlayers: 3, maxPlayers: 12, latencyMs: 48 },
+  { onlinePlayers: 12, maxPlayers: 24, latencyMs: 26 },
+];
 
-function syncTone(phase: LauncherController["serverSync"]["phase"]): Tone {
-  switch (phase) {
-    case "current":
-      return "success";
-    case "update":
-      return "warning";
-    case "error":
-      return "danger";
-    case "probing":
-      return "info";
-    default:
-      return "neutral";
-  }
-}
-
-export function OverviewPage({
-  controller,
-  onNavigate,
-}: {
+export function OverviewPage({ controller, onNavigate }: {
   controller: LauncherController;
   onNavigate: (page: PageId) => void;
 }) {
   const {
-    tauriRuntime,
-    status,
-    activeInstance,
-    settings,
-    updateSettings,
-    serverStatus,
-    serverSync,
-    busy,
-    phase,
-    pid,
-    error,
-    clearError,
-    handleLaunch,
-    handleSync,
-    handleInstallJava,
-    refreshServerStatus,
-    refreshServerSync,
-    javaInstallProgress,
-    javaInstallError,
-    serverAddressPending,
-    activities,
-    systemMemory,
-    derived,
+    tauriRuntime, status, activeInstance, instanceList, serverStatus, serverSync,
+    phase, busy, pid, derived, instanceBusy, serverAddressPending,
+    settings, systemMemory, accountStatus, serverAccount, handleLaunch, handleSync,
+    handleSwitchInstance, refreshServerStatus, refreshServerSync, updateSettings,
   } = controller;
+  const [dialog, setDialog] = useState<"switch" | "details" | "cover" | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  useEffect(() => {
+    if (!previewing) return;
+    const timer = window.setTimeout(() => setPreviewing(false), 3600);
+    return () => window.clearTimeout(timer);
+  }, [previewing]);
 
-  const minecraftVersion =
-    serverSync.data?.minecraft ??
-    activeInstance?.minecraftVersion ??
-    status?.gameVersion ??
-    "1.21.1";
-  const loader = serverSync.data?.loader ?? activeInstance?.loader ?? null;
-  const loaderLabel = loader
-    ? `${LOADER_LABELS[loader.kind]} ${loader.version}`
-    : "Vanilla";
-  const autoJoin = serverSync.data?.autoJoin ?? activeInstance?.autoJoin ?? true;
-  const memoryRange = recommendedMemoryRangeMb(
-    systemMemory?.totalMb,
-    systemMemory?.availableMb,
-  );
-  const effectiveMemoryMb = resolveMemoryMb(
-    settings,
-    systemMemory?.totalMb,
-    systemMemory?.availableMb,
-  );
+  const instances = instanceList?.instances ?? [];
+  const index = instances.findIndex((instance) => instance.id === activeInstance?.id);
+  const name = activeInstance?.name ?? status?.instanceName ?? "好友服务器";
+  const stats = tauriRuntime ? serverStatus.data : previewStats[index];
+  const offline = serverStatus.phase === "offline";
+  const minecraft = serverSync.data?.minecraft ?? activeInstance?.minecraftVersion ?? status?.gameVersion;
+  const loader = serverSync.data?.loader ?? activeInstance?.loader;
+  const loaderLabel = loader ? `${LOADER_LABELS[loader.kind]} ${loader.version}` : "Vanilla";
+  const autoJoin = serverSync.data?.autoJoin ?? activeInstance?.autoJoin ?? status?.instanceAutoJoin;
+  const memory = resolveMemoryMb(settings, systemMemory?.totalMb, systemMemory?.availableMb);
+  const missingName = !serverAccount && !accountStatus.profile && !settings.username.trim();
+  const locked = derived.instanceActionsLocked || previewing;
+  const needsUpdate = serverSync.phase === "update";
+  const recheck = serverSync.phase === "error";
+  const checking = serverAddressPending || serverSync.phase === "probing";
+  const traveling = previewing || phase === "checking" || phase === "launching" ||
+    busy === "launching" || busy === "syncing" || busy === "preparing";
+  const disabled = tauriRuntime
+    ? needsUpdate || recheck
+      ? locked
+      : derived.launchDisabled
+    : locked || !activeInstance;
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    void handleLaunch();
-  };
+  function switchTo(id: string) {
+    if (locked) return;
+    setDialog(null);
+    if (id !== activeInstance?.id) void handleSwitchInstance(id);
+  }
 
-  const primaryAction =
-    serverSync.phase === "update"
-      ? "sync"
-      : serverSync.phase === "error"
-        ? "recheck"
-        : "launch";
+  function start() {
+    if (disabled) return;
+    if (!tauriRuntime) setPreviewing(true);
+    else if (needsUpdate) void handleSync();
+    else if (recheck) void refreshServerSync();
+    else void handleLaunch();
+  }
 
-  const refreshing =
-    serverStatus.phase === "loading" || serverSync.phase === "probing";
-  const statusBooting = !status;
+  function launchLabel() {
+    if (previewing) return "启动演示中";
+    if (derived.isRunning) return "游戏运行中";
+    if (busy === "syncing") return "正在更新";
+    if (busy === "installingJava") return "正在安装 Java";
+    if (traveling) return phase === "checking" ? "正在准备" : "正在启动";
+    if (instanceBusy) return "处理中";
+    if (checking) return "检查同步";
+    if (needsUpdate) return "更新客户端";
+    if (recheck) return "重新检查";
+    return autoJoin === false ? "启动游戏" : "进入服务器";
+  }
 
+  function statusLabel() {
+    if (!tauriRuntime) return previewing ? "模拟启动，不会打开游戏" : "浏览器预览";
+    if (derived.isRunning) return pid ? `运行中 · PID ${pid}` : "游戏运行中";
+    if (traveling || checking || instanceBusy) return launchLabel();
+    if (recheck) return "同步检查失败";
+    if (needsUpdate) return "客户端需要更新";
+    if (!status) return "等待启动器就绪";
+    if (!derived.javaAvailable) return "等待安装 Java";
+    if (missingName) return "请设置游戏昵称";
+    return serverSync.phase === "current" ? "客户端已同步" : "常规服务器";
+  }
+
+  const working = traveling || checking || instanceBusy || busy === "installingJava";
+  const ready = tauriRuntime && !disabled && !needsUpdate && !recheck;
   return (
-    <div className="page page-overview">
-      <section className="hero" aria-labelledby="overview-instance-name">
-        <div className="hero-main">
-          <div className="hero-head">
-            <span className="hero-kicker">当前实例</span>
-            <h1 id="overview-instance-name" title={activeInstance?.name}>
-              {activeInstance?.name ?? status?.instanceName ?? "好友服务器"}
-            </h1>
-            <p className="hero-subtitle">
-              {autoJoin ? "启动后自动进入服务器" : "启动到主界面"}
-            </p>
-          </div>
+    <div className="page-overview">
+      <WorldPostcard instances={instances} index={index} locked={locked} traveling={traveling}
+        onSwitch={switchTo} />
 
-          <div className="hero-server">
-            <div className="hero-server-identity">
-              {serverStatus.data?.favicon ? (
-                <img
-                  className="server-favicon"
-                  src={serverStatus.data.favicon}
-                  alt=""
-                />
-              ) : (
-                <span className="server-favicon server-favicon-fallback">
-                  <GlobeIcon />
-                </span>
-              )}
-              <div className="hero-server-address">
-                <label htmlFor="overview-server-address">服务器地址</label>
-                <input
-                  id="overview-server-address"
-                  type="text"
-                  value={settings.server}
-                  placeholder="play.example.com:25565"
-                  autoComplete="off"
-                  spellCheck={false}
-                  maxLength={255}
-                  onChange={(event) =>
-                    updateSettings({ server: event.target.value })
-                  }
-                />
-              </div>
-            </div>
+      <LaunchNotices key={activeInstance?.id} controller={controller} />
+      {tauriRuntime && missingName && (
+        <Notice tone="warning" title="请先设置游戏昵称" action={
+          <button type="button" className="text-button" onClick={() => onNavigate("account")}>前往账户</button>
+        } />
+      )}
 
-            <div className="hero-server-state">
-              <StatusBadge
-                tone={serverTone(serverStatus.phase)}
-                label={
-                  serverStatus.phase === "online"
-                    ? "在线"
-                    : serverStatus.phase === "loading"
-                      ? "刷新中"
-                      : serverStatus.phase === "offline"
-                        ? "离线"
-                        : serverStatus.phase === "unsupported"
-                          ? "预览模式"
-                          : "等待中"
-                }
-                pulse={serverStatus.phase === "online"}
-              />
-              <span className="hero-server-count">
-                <strong>{serverStatus.data?.onlinePlayers ?? "—"}</strong>
-                <span>/ {serverStatus.data?.maxPlayers ?? "—"}</span>
-              </span>
-              <button
-                className={`icon-button${refreshing ? " is-spinning" : ""}`}
-                type="button"
-                aria-label="刷新服务器状态与同步"
-                title="刷新服务器状态与同步"
-                disabled={!tauriRuntime || serverAddressPending || refreshing}
-                onClick={() => {
-                  void refreshServerStatus();
-                  void refreshServerSync();
-                }}
-              >
+      <div className="launchpad">
+        <div className="world-identity">
+          <h1>
+            <button className="world-title" type="button" aria-haspopup="dialog" title={`${name} · 切换实例`}
+              onClick={() => setDialog("switch")}>
+              <span>{name}</span><ChevronDownIcon />
+            </button>
+          </h1>
+          <div className="world-meta">
+            <button type="button" title="服务器与运行环境" onClick={() => setDialog("details")}>
+              <PlayersIcon />
+              {offline ? "服务器离线" : serverAddressPending || !stats ? "正在查询" : `${stats.onlinePlayers} / ${stats.maxPlayers} 在线`}
+              {!offline && !serverAddressPending && stats && <><SignalIcon />{stats.latencyMs} ms</>}
+            </button>
+            {tauriRuntime && (
+              <button type="button" aria-label="刷新服务器状态与同步" title="刷新服务器状态与同步"
+                disabled={locked || checking || serverStatus.phase === "loading"}
+                onClick={() => { void refreshServerStatus(); void refreshServerSync(); }}>
                 <RefreshIcon />
               </button>
-            </div>
+            )}
           </div>
-
-          <p
-            className={
-              serverStatus.error && serverStatus.phase === "offline"
-                ? "hero-server-motd is-error"
-                : "hero-server-motd"
-            }
-            title={serverStatus.error ?? serverStatus.data?.motd}
-          >
-            {serverStatus.error && serverStatus.phase === "offline"
-              ? serverStatus.error
-              : (serverStatus.data?.motd ??
-                (serverStatus.phase === "online"
-                  ? "服务器没有设置简介"
-                  : "正在获取服务器简介"))}
-          </p>
-
-          <ul className="hero-facts" aria-label="运行环境">
-            <li>
-              <span>Minecraft</span>
-              <strong>{minecraftVersion}</strong>
-            </li>
-            <li>
-              <span>加载器</span>
-              <strong>{loaderLabel}</strong>
-            </li>
-            <li>
-              <span>延迟</span>
-              <strong>
-                {serverStatus.data ? `${serverStatus.data.latencyMs} ms` : "—"}
-              </strong>
-            </li>
-            <li>
-              <span>版本</span>
-              <strong>{serverStatus.data?.versionName ?? "未知"}</strong>
-            </li>
-          </ul>
-
-          {serverSync.data?.insecureTransport ? (
-            <Notice tone="info" title="更新源使用 HTTP">
-              清单和文件未加密，仅建议在可信网络使用。
-            </Notice>
-          ) : null}
-
-          {serverSync.phase === "update" && serverSync.data ? (
-            <Notice tone="warning" title="客户端文件需要更新">
-              {serverSync.data.name ?? "Mossbridge 服务器"}
-              {serverSync.data.packVersion
-                ? ` ${serverSync.data.packVersion}`
-                : ""}
-              {" · "}
-              缺失 {serverSync.data.missingFiles} 个，不一致{" "}
-              {serverSync.data.mismatchedFiles} 个，需下载{" "}
-              {formatBytes(serverSync.data.updateBytes)}
-            </Notice>
-          ) : null}
-
-          {serverSync.phase === "error" ? (
-            <Notice tone="danger" title="无法完成客户端同步检查">
-              {serverSync.error}
-            </Notice>
-          ) : null}
-
-          {statusBooting ? (
-            <div className="boot-skeleton" aria-busy="true">
-              <Skeleton rows={2} />
-              <span className="visually-hidden">正在读取启动器状态</span>
-            </div>
-          ) : null}
-
-          {status && !derived.javaAvailable ? (
-            <Notice
-              tone="warning"
-              title={`未检测到 Java ${status.javaRequiredMajor}`}
-              action={
-                status.javaInstallSupported ? (
-                  <button
-                    className="button button-secondary"
-                    type="button"
-                    disabled={
-                      !tauriRuntime ||
-                      busy !== null ||
-                      phase !== "idle" ||
-                      controller.instanceBusy
-                    }
-                    onClick={() => void handleInstallJava()}
-                  >
-                    {busy === "installingJava" ? (
-                      <>
-                        <Spinner />
-                        正在安装
-                      </>
-                    ) : (
-                      "下载便携 Java 21"
-                    )}
-                  </button>
-                ) : null
-              }
-            >
-              {status.javaInstallSupported
-                ? "仅下载最小 Temurin JRE 运行时，免安装系统组件，下载后自动校验。"
-                : "请配置 JAVA_HOME 或 MOSSBRIDGE_JAVA。"}
-              {status.javaError ? (
-                <span className="notice-detail">{status.javaError}</span>
-              ) : null}
-              <JavaInstallProgressView progress={javaInstallProgress} />
-              {javaInstallError ? (
-                <span className="notice-detail" role="alert">
-                  {javaInstallError}
-                </span>
-              ) : null}
-            </Notice>
-          ) : null}
-
-          {error ? (
-            <Notice
-              tone="danger"
-              title="操作失败"
-              role="alert"
-              action={
-                <button
-                  className="text-button"
-                  type="button"
-                  onClick={clearError}
-                >
-                  知道了
-                </button>
-              }
-            >
-              {error}
-            </Notice>
-          ) : null}
         </div>
-
-        <div className="hero-action">
-          <form className="launch-form" onSubmit={handleSubmit}>
-            <details className="launch-memory-disclosure">
-              <summary>
-                <span className="launch-memory-summary">
-                  <MemoryIcon />
-                  运行内存
-                </span>
-                <span className="launch-memory-summary-value">
-                  <span>
-                    {settings.memoryMode === "auto" ? "自动" : "手动"}
-                  </span>
-                  <strong>{formatMemoryMb(effectiveMemoryMb)}</strong>
-                </span>
-                <span className="launch-memory-chevron" aria-hidden="true">
-                  <ChevronDownIcon />
-                </span>
-              </summary>
-              <div className="launch-memory-panel">
-                <div className="memory-mode" role="group" aria-label="内存分配模式">
-                  <button
-                    className={
-                      settings.memoryMode === "auto" ? "is-active" : ""
-                    }
-                    type="button"
-                    aria-pressed={settings.memoryMode === "auto"}
-                    onClick={() => updateSettings({ memoryMode: "auto" })}
-                  >
-                    自动
-                  </button>
-                  <button
-                    className={
-                      settings.memoryMode === "manual" ? "is-active" : ""
-                    }
-                    type="button"
-                    aria-pressed={settings.memoryMode === "manual"}
-                    onClick={() => updateSettings({ memoryMode: "manual" })}
-                  >
-                    手动
-                  </button>
-                </div>
-                <div className="memory-device">
-                  <span>
-                    <span>机器内存</span>
-                    <strong>
-                      {systemMemory
-                        ? `${formatMemoryMb(systemMemory.availableMb)} 可用 / ${formatMemoryMb(systemMemory.totalMb)}`
-                        : "正在读取"}
-                    </strong>
-                  </span>
-                  <span>
-                    <span>推荐范围</span>
-                    <strong>
-                      {formatMemoryMb(memoryRange.minMb)} –{" "}
-                      {formatMemoryMb(memoryRange.maxMb)}
-                    </strong>
-                  </span>
-                </div>
-                {settings.memoryMode === "manual" ? (
-                  <input
-                    id="overview-memory"
-                    type="range"
-                    min={512}
-                    max={8192}
-                    step={512}
-                    value={settings.memoryMb}
-                    aria-label="手动运行内存"
-                    aria-valuetext={formatMemoryMb(settings.memoryMb)}
-                    onChange={(event) =>
-                      updateSettings({
-                        memoryMb: Number(event.target.value),
-                      })
-                    }
-                  />
-                ) : (
-                  <p>自动从推荐范围下限开始，不需要每次重新调整。</p>
-                )}
-              </div>
-            </details>
-
-            <div className="launch-status-row">
-              <StatusBadge
-                tone={syncTone(serverSync.phase)}
-                label={
-                  serverSync.phase === "probing"
-                    ? "检查同步"
-                    : serverSync.phase === "unsupported"
-                      ? "常规服务器"
-                      : serverSync.phase === "current"
-                        ? "客户端已同步"
-                        : serverSync.phase === "update"
-                          ? "需要更新"
-                          : "同步检查失败"
-                }
-                pulse={serverSync.phase === "probing"}
-              />
-              <StatusBadge
-                tone={
-                  derived.isRunning
-                    ? "success"
-                    : phase === "idle"
-                      ? "neutral"
-                      : "info"
-                }
-                label={
-                  derived.isRunning
-                    ? "游戏运行中"
-                    : phase === "checking"
-                      ? "准备中"
-                      : phase === "launching"
-                        ? "启动中"
-                        : "等待启动"
-                }
-                pulse={phase !== "idle"}
-              />
-            </div>
-
-            <button
-              className="button button-primary button-large"
-              type={primaryAction === "launch" ? "submit" : "button"}
-              disabled={
-                primaryAction === "launch"
-                  ? derived.launchDisabled
-                  : !tauriRuntime ||
-                    serverAddressPending ||
-                    busy !== null ||
-                    phase !== "idle"
-              }
-              onClick={
-                primaryAction === "sync"
-                  ? () => void handleSync()
-                  : primaryAction === "recheck"
-                    ? () => void refreshServerSync()
-                    : undefined
-              }
-            >
-              {busy === "syncing" ? (
-                <>
-                  <Spinner />
-                  正在更新
-                </>
-              ) : busy === "launching" || phase === "launching" ? (
-                <>
-                  <Spinner />
-                  正在启动
-                </>
-              ) : derived.isRunning ? (
-                <>
-                  <Spinner />
-                  游戏运行中
-                </>
-              ) : serverSync.phase === "probing" ? (
-                <>
-                  <Spinner />
-                  检查同步
-                </>
-              ) : primaryAction === "sync" ? (
-                <>
-                  <DownloadIcon />
-                  更新客户端
-                </>
-              ) : primaryAction === "recheck" ? (
-                <>
-                  <RefreshIcon />
-                  重新检查
-                </>
-              ) : (
-                <>
-                  <PlayIcon />
-                  进入服务器
-                </>
-              )}
-            </button>
-
-            <p className="launch-hint">
-              {!tauriRuntime
-                ? "浏览器预览模式下无法启动游戏。"
-                : derived.isRunning
-                  ? pid
-                    ? `Minecraft 正在运行（PID ${pid}）`
-                    : "Minecraft 正在运行"
-                  : derived.launchDisabled
-                    ? "启动前需要完成环境准备。"
-                    : "环境已就绪，可以直接进入服务器。"}
-            </p>
-          </form>
-        </div>
-      </section>
-
-      <div className="overview-grid">
-        <SectionCard
-          title="环境"
-          description="实例目录、Java 与进程"
-          icon={<FolderIcon />}
-          actions={
-            <button
-              className="text-button"
-              type="button"
-              onClick={() => onNavigate("settings")}
-            >
-              全部设置
-            </button>
-          }
-        >
-          <KeyValueList
-            items={[
-              {
-                label: "实例目录",
-                value: shortPath(activeInstance?.gameRoot ?? status?.dataRoot ?? null),
-                title: activeInstance?.gameRoot ?? status?.dataRoot,
-              },
-              {
-                label: "共享文件",
-                value: shortPath(status?.installRoot ?? null),
-                title: status?.installRoot,
-              },
-              {
-                label: "Java",
-                value: status?.javaVersion
-                  ? `Java ${status.javaVersion}`
-                  : derived.javaAvailable
-                    ? "已检测到"
-                    : "未检测到",
-                title: status?.javaPath ?? undefined,
-              },
-              {
-                label: "进程",
-                value: pid ? `PID ${pid}` : "尚未启动",
-              },
-            ]}
-          />
-          <div className="env-foot">
-            <span className="env-foot-item">
-              <JavaIcon />
-              {status?.javaPath ? shortPath(status.javaPath) : "Java 未就绪"}
-            </span>
-            <span className="env-foot-item">
-              <TerminalIcon />
-              {pid ? `PID ${pid}` : "无运行进程"}
-            </span>
-          </div>
-        </SectionCard>
-
-        <SectionCard
-          title="最近任务"
-          description={busy ? "处理中" : `最近 ${Math.min(activities.length, 5)} 条`}
-          icon={<ActivityIcon />}
-          className="overview-activity"
-          actions={
-            <button
-              className="text-button"
-              type="button"
-              onClick={() => onNavigate("activity")}
-            >
-              查看全部
-              <ChevronRightIcon />
-            </button>
-          }
-        >
-          {activities.length === 0 ? (
-            <EmptyState
-              title="还没有活动记录"
-              description="启动游戏或检查更新后，这里会显示进度。"
-            />
-          ) : (
-            <ul className="activity-compact" aria-live="polite">
-              {activities.slice(0, 5).map((activity) => (
-                <li className={`activity-compact-item is-${activity.level}`} key={activity.id}>
-                  <span className="activity-compact-dot" aria-hidden="true" />
-                  <span className="activity-compact-stage">
-                    {STAGE_LABELS[activity.stage]}
-                  </span>
-                  <span className="activity-compact-message">{activity.message}</span>
-                  <time>{activity.time}</time>
-                </li>
-              ))}
-            </ul>
-          )}
-        </SectionCard>
+        <button type="button" className="launch-button" disabled={disabled} onClick={start}
+          title={tauriRuntime ? undefined : "浏览器预览仅演示启动动画"}>
+          {working ? <Spinner /> : needsUpdate ? <DownloadIcon /> : recheck ? <RefreshIcon /> : <PlayIcon />}
+          {launchLabel()}
+        </button>
       </div>
+
+      <footer className="world-footer">
+        <button type="button" title="查看运行环境" onClick={() => setDialog("details")}>
+          <PackageIcon /><span>Minecraft {minecraft ?? "—"}</span><span>{loaderLabel}</span>
+        </button>
+        <button type="button" title="查看下载任务" onClick={() => onNavigate("activity")}>
+          {ready ? <CheckIcon /> : <InfoIcon />}<span role="status">{statusLabel()}</span>
+        </button>
+      </footer>
+
+      <Modal open={dialog === "switch"} onClose={() => setDialog(null)} title="切换实例" size="small"
+        footer={<>
+          {activeInstance && <button type="button" className="text-button" onClick={() => setDialog("cover")}>编辑当前封面</button>}
+          <button type="button" className="button" onClick={() => onNavigate("instances")}>管理实例</button>
+        </>}>
+        {instances.length === 0 && <p>还没有实例，可以从整合包创建。</p>}
+        {dialog === "switch" && instances.map((instance) => (
+          <button type="button" className="switch-choice" key={instance.id} disabled={locked}
+            aria-current={instance.id === activeInstance?.id ? "true" : undefined} onClick={() => switchTo(instance.id)}>
+            <InstanceThumbnail id={instance.id} />
+            <span>{instance.name}<small>{instance.minecraftVersion} · {instance.loader ? LOADER_LABELS[instance.loader.kind] : "Vanilla"}</small></span>
+            {instance.id === activeInstance?.id && <CheckIcon />}
+          </button>
+        ))}
+      </Modal>
+      {dialog === "cover" && activeInstance && <PostcardEditor instance={activeInstance} onClose={() => setDialog(null)} />}
+      <Modal open={dialog === "details"} onClose={() => setDialog(null)} title="服务器与运行环境" description={name}
+        footer={<button type="button" className="button" onClick={() => onNavigate("settings")}>全部设置</button>}>
+        <Field label="服务器地址">
+          <input value={settings.server} maxLength={255} autoComplete="off" spellCheck={false}
+            disabled={instanceBusy || !!busy || phase !== "idle" || previewing}
+            onChange={(event) => updateSettings({ server: event.target.value })} />
+        </Field>
+        {offline ? <Notice tone="warning" title="服务器离线">{serverStatus.error}</Notice> : serverStatus.data && (
+          <div className="server-description">
+            {serverStatus.data.favicon && <img src={serverStatus.data.favicon} alt="" />}
+            <p>{serverStatus.data.motd || "暂无服务器简介"}</p>
+          </div>
+        )}
+        <KeyValueList items={[
+          { label: "服务器版本", value: serverStatus.data?.versionName ?? "—" },
+          { label: "启动行为", value: autoJoin === false ? "进入主界面" : "自动进入服务器" },
+          { label: "运行内存", value: `${settings.memoryMode === "auto" ? "自动" : "手动"} · ${formatMemoryMb(memory)}` },
+          { label: "Java", value: status?.javaVersion ?? status?.javaPath ?? "—", title: status?.javaPath ?? undefined },
+          { label: "实例目录", value: activeInstance?.gameRoot ?? status?.dataRoot ?? "—" },
+          { label: "共享文件", value: status?.installRoot ?? "—" },
+          { label: "进程", value: pid ? `PID ${pid}` : "尚未启动" },
+        ]} />
+      </Modal>
     </div>
   );
 }

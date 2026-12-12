@@ -1,6 +1,8 @@
 import { useState } from "react";
+import type { GameInstance } from "../api";
 import type { LauncherController } from "../hooks/useLauncherState";
-import { instanceInitial, LOADER_LABELS } from "../lib/format";
+import { LOADER_LABELS } from "../lib/format";
+import { InstanceThumbnail, PostcardEditor } from "../components/PostcardEditor";
 import {
   ChevronRightIcon,
   FolderIcon,
@@ -28,18 +30,16 @@ export function InstancesPage({
   const {
     instanceList,
     activeInstance,
-    instanceBusy,
     instanceError,
     clearInstanceError,
     handleSwitchInstance,
     tauriRuntime,
-    busy,
-    phase,
   } = controller;
 
   const [pendingId, setPendingId] = useState<string | null>(null);
+  const [coverTarget, setCoverTarget] = useState<GameInstance | null>(null);
   const instances = instanceList?.instances ?? [];
-  const locked = instanceBusy || busy !== null || phase !== "idle";
+  const locked = controller.derived.instanceActionsLocked;
 
   const handleSwitch = async (id: string) => {
     if (id === activeInstance?.id || pendingId) {
@@ -58,8 +58,8 @@ export function InstancesPage({
     <div className="page page-instances">
       <PageHeader
         kicker="INSTANCES"
-        title="实例"
-        description="每个实例独立保存服务器地址、mods、配置和存档。切换实例会立即刷新服务器状态与同步检查。"
+        title="实例库"
+        description="选择实例切换服务器，或单独设置它的封面和寄语。"
         actions={
           <button
             className="button button-primary"
@@ -74,7 +74,7 @@ export function InstancesPage({
 
       {!tauriRuntime ? (
         <Notice tone="info" title="浏览器预览模式">
-          示例数据仅用于展示布局，切换与创建实例需要在桌面应用中完成。
+          可以切换示例实例和编辑封面。创建实例或启动游戏请使用桌面应用。
         </Notice>
       ) : null}
 
@@ -133,7 +133,7 @@ export function InstancesPage({
               const isActive = instance.id === instanceList?.activeId;
               const isPending = pendingId === instance.id;
               return (
-                <li key={instance.id}>
+                <li key={instance.id} className="instance-row-wrap">
                   <button
                     className={`instance-row${isActive ? " is-active" : ""}`}
                     type="button"
@@ -142,9 +142,7 @@ export function InstancesPage({
                     aria-current={isActive ? "true" : undefined}
                     onClick={() => void handleSwitch(instance.id)}
                   >
-                    <span className="instance-row-mark" aria-hidden="true">
-                      {instanceInitial(instance.name)}
-                    </span>
+                    <InstanceThumbnail id={instance.id} />
                     <span className="instance-row-copy">
                       <strong>{instance.name}</strong>
                       <span className="instance-row-meta">
@@ -171,12 +169,19 @@ export function InstancesPage({
                       </span>
                     )}
                   </button>
+                  <div className="instance-row-tools">
+                    <button type="button" className="text-button" onClick={() => setCoverTarget(instance)}>
+                      编辑封面
+                    </button>
+                  </div>
                 </li>
               );
             })}
           </ul>
         )}
       </SectionCard>
+
+      {coverTarget && <PostcardEditor instance={coverTarget} onClose={() => setCoverTarget(null)} />}
 
       {activeInstance ? (
         <SectionCard
@@ -224,10 +229,6 @@ export function InstancesPage({
         </SectionCard>
       ) : null}
 
-      <Notice tone="info" title="删除与重命名">
-        当前后端尚未提供删除或重命名实例的命令，因此这里只提供切换与创建。删除实例需要先在 Rust 侧注册对应
-        command。
-      </Notice>
     </div>
   );
 }

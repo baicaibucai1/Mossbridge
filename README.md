@@ -25,12 +25,14 @@
 - [服务器账户与皮肤](docs/accounts.md)
 - [NeoForge 登录桥接](server-bridge/README.md)
 - [Spike 计划](docs/spike-plan.md)
-- [白底图标](docs/icon-concepts/mossbridge-icon-white.svg)
-- [黑底图标](docs/icon-concepts/mossbridge-icon-black.svg)
+- [应用图标](app-icon.svg)
+- [界面标志](src/assets/mark.svg) · [Mossbridge 字标](src/assets/wordmark.svg)
 
-## 图标
+## 首页与实例封面
 
-白底与黑底版本共用同一套立方体轮廓，仅调整背景和表面渐变。Windows 可执行文件、安装包与界面统一使用白底版本；黑底版本作为深色场景备用资产保留。
+点击左上角 Mossbridge 返回首页。点击实例名打开快速切换菜单，或用封面两侧的箭头切换实例。点击在线人数或版本栏可查看服务器简介、运行环境和进程。下载图标打开任务与日志，右上角头像打开账户。
+
+在「实例库 → 编辑封面」中选择内置场景、浮岛线稿，或使用一张不超过 10 MB 的本地 JPG、PNG 或 WebP 图片。点击首页图片可以临时隐藏或显示题字。清空标题和寄语后保存可只显示图片。封面和文字按照实例 ID 存在本机 WebView 的 IndexedDB 中，不上传到服务器，不随整合包导出。默认实例使用松林主题，其他未配置的实例以及无法加载图片的实例显示浮岛线稿。
 
 ## 安装版
 
@@ -47,7 +49,7 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
 - `%APPDATA%\Mossbridge\instances.json`：实例名称、服务器地址和当前实例。
 - `%APPDATA%\Mossbridge\java\runtime\temurin-21`：Mossbridge 管理的 Java 运行时，位于游戏目录之外，避免整合包覆盖文件被误当成 Java。
 
-左侧底部的“实例管理”入口可切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。实例管理可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack` / `.zip`；Modrinth、CurseForge 和元数据完整的完整实例 ZIP 会创建独立实例并安装客户端文件，MultiMC/Prism 当前只做识别与展示。实例管理中的“导出当前实例”可以生成可重新导入的 `.mrpack`，默认不含存档和个人设置。关闭主窗口时应用会隐藏到系统托盘通知区域，不在任务栏保留窗口；点击托盘图标或菜单可重新打开，托盘菜单也可彻底退出。
+顶部「实例库」可以切换或新建实例。不同实例的服务器地址和游戏文件互不影响，版本、运行库和资源文件继续共用。「整合包」页可扫描服务端 CLI 的 `.mrpack` 目录，也可直接拖入本地 `.mrpack` / `.zip`；Modrinth、CurseForge 和元数据完整的完整实例 ZIP 会创建独立实例并安装客户端文件，MultiMC/Prism 当前只做识别与展示。「导出当前实例」可以生成可重新导入的 `.mrpack`，默认不含存档和个人设置。关闭主窗口时应用会隐藏到系统托盘通知区域，不在任务栏保留窗口；点击托盘图标或菜单可重新打开，托盘菜单也可彻底退出。
 
 首次以 Mossbridge 启动时，如果新数据目录不存在且旧目录 `%APPDATA%\MCLauncher\minecraft` 存在，启动器会尝试将旧目录原子迁移到新位置；迁移失败时继续使用旧目录，保证已有客户端仍可启动。
 
@@ -63,7 +65,7 @@ Start-Process 'target\release\bundle\nsis\Mossbridge_0.1.0_x64-setup.exe'
 pnpm dev
 ```
 
-打开 <http://127.0.0.1:1420/>。浏览器预览会使用演示状态，不探测本机 Java，也不会启动游戏；修改 `src/` 后会即时热更新。功能完成后仍需执行 `pnpm build` 和 `pnpm tauri build` 验证桌面产物。
+打开 <http://127.0.0.1:1420/>。浏览器预览提供三个示例实例，可以切换封面和演示过桥动画，不探测本机 Java，也不会启动游戏。预览的封面设置与桌面版独立。修改 `src/` 后会即时热更新。功能完成后仍需执行 `pnpm build` 和 `pnpm tauri build` 验证桌面产物。
 
 ```powershell
 pnpm install
@@ -118,7 +120,7 @@ cargo build -p mossbridge-server --release --target x86_64-unknown-linux-musl
 
 首次启动会下载版本 JSON、client jar、libraries、assets 和 natives。未登录微软账户时使用离线用户名；登录后启动器会在每次启动前刷新微软令牌并使用正版档案。
 
-服务器账户在左侧账户页管理。服务端 CLI 的 `offline`、`managed`、`mixed` 模式都可以登记账户；`managed` 必须配置访问密钥。创建时会显示一次 6 位换绑码，设备令牌保存在 Windows 凭据管理器。托管账户支持改名、换绑和 PNG 皮肤上传；`mixed` 模式仍允许游客按原名进入。稳定 UUID 需要部署 [`server-bridge`](server-bridge/README.md)，否则原版离线服务端仍会按游戏名计算 UUID。原版客户端不接受未签名的服务器皮肤，因此皮肤目前只在启动器账户中心预览。详见 [服务器账户与皮肤](docs/accounts.md)。
+点击右上角头像管理服务器账户。服务端 CLI 的 `offline`、`managed`、`mixed` 模式都可以登记账户；`managed` 必须配置访问密钥。创建时会显示一次 6 位换绑码，设备令牌保存在 Windows 凭据管理器。托管账户支持改名、换绑和 PNG 皮肤上传；`mixed` 模式仍允许游客按原名进入。稳定 UUID 需要部署 [`server-bridge`](server-bridge/README.md)，否则原版离线服务端仍会按游戏名计算 UUID。原版客户端不接受未签名的服务器皮肤，因此皮肤目前只在启动器中预览。详见 [服务器账户与皮肤](docs/accounts.md)。
 
 微软登录需要自有 Azure 应用 client ID。可在账户页填写 Azure 应用 ID，也可设置 `MOSSBRIDGE_MS_CLIENT_ID` 或在构建时提供同名环境变量。登录只把 refresh token 与公开档案写入 Windows Credential Manager，access token 仅存在内存中。Minecraft Services 对新 Azure 应用有独立准入要求，具体配置与验证方法见 [微软登录](docs/microsoft-auth.md)。
 

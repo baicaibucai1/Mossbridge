@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import brandIcon from "../../docs/icon-concepts/mossbridge-icon-white.svg";
+import { Brand } from "./Brand";
 
 export function BootScreen({
   messages,
@@ -33,13 +33,7 @@ export function BootScreen({
       aria-live="polite"
       aria-label="Mossbridge 正在启动"
     >
-      <div className="boot-emblem" aria-hidden="true">
-        <span className="boot-orbit" />
-        <span className="boot-logo">
-          <img src={brandIcon} alt="" />
-        </span>
-      </div>
-      <span className="boot-kicker">MOSSBRIDGE</span>
+      <Brand />
       <p className="boot-message" key={message}>
         {message}
       </p>

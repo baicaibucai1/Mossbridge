@@ -1,12 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLauncherState } from "./hooks/useLauncherState";
 import { loadLoadingMessages } from "./launcher-config";
-import { handleTitlebarDrag, Sidebar } from "./components/Shell";
+import { LauncherHeader } from "./components/Shell";
 import { BootScreen } from "./components/BootScreen";
 import { DeviceCodeDialog } from "./components/DeviceCodeDialog";
 import { UpdateBanner } from "./components/UpdateBanner";
-import { WindowControls } from "./components/WindowControls";
-import { SidebarAccountCard } from "./components/SidebarAccount";
 import { OverviewPage } from "./pages/OverviewPage";
 import { InstancesPage } from "./pages/InstancesPage";
 import { PacksPage } from "./pages/PacksPage";
@@ -25,7 +23,10 @@ export default function App() {
   const loadingMessages = useRef(loadLoadingMessages());
   const mainRef = useRef<HTMLElement>(null);
 
-  const { statusSettled, busy, tauriRuntime } = controller;
+  const {
+    statusSettled,
+    busy,
+  } = controller;
 
   useEffect(() => {
     if (!statusSettled) {
@@ -72,13 +73,6 @@ export default function App() {
     mainRef.current?.scrollTo({ top: 0 });
   }, [page]);
 
-  const activeTaskCount = useMemo(() => {
-    if (controller.derived.isRunning || busy !== null) {
-      return 1;
-    }
-    return 0;
-  }, [busy, controller.derived.isRunning]);
-
   const handleNavigate = (next: PageId) => {
     setPage(next);
   };
@@ -88,35 +82,9 @@ export default function App() {
       className={`app-shell${bootReady ? "" : " app-booting"}`}
       aria-busy={!bootReady || busy !== null}
     >
-      <aside
-        className="app-sidebar"
-        onMouseDown={(event) => handleTitlebarDrag(tauriRuntime, event)}
-      >
-        <SidebarAccountCard
-          controller={controller}
-          active={page === "account"}
-          onOpen={() => handleNavigate("account")}
-        />
-        <Sidebar
-          activePage={page}
-          onNavigate={handleNavigate}
-          activityCount={activeTaskCount}
-          updateAvailable={Boolean(controller.updateInfo)}
-          instancesCount={controller.instanceList?.instances.length ?? 0}
-        />
-        <div className="sidebar-meta">
-          <span>Mossbridge {controller.status?.launcherVersion ?? "0.1.0"}</span>
-          <span>非官方私人服务器客户端</span>
-        </div>
-      </aside>
-
       <div className="app-body">
-        <div
-          className="window-drag-bar"
-          data-tauri-drag-region
-          aria-hidden="true"
-        />
-        <main className="app-main" ref={mainRef} aria-busy={busy !== null}>
+        <LauncherHeader controller={controller} page={page} onNavigate={handleNavigate} />
+        <main className={`app-main${page === "overview" ? " is-home" : ""}`} ref={mainRef} aria-busy={busy !== null}>
           {controller.updateInfo && !controller.updateDismissed ? (
             <UpdateBanner
               update={controller.updateInfo}
@@ -142,18 +110,12 @@ export default function App() {
             {page === "settings" ? <SettingsPage controller={controller} /> : null}
           </div>
 
-          <footer className="app-footer">
-            <span>Minecraft 是 Mojang Studios 的商标，本项目与其无隶属关系。</span>
-          </footer>
+          {page !== "overview" && (
+            <footer className="app-footer">
+              Mossbridge {controller.appVersion} · Minecraft 是 Mojang Studios 的商标，本项目与其无隶属关系。
+            </footer>
+          )}
         </main>
-      </div>
-
-      <div
-        className="window-chrome"
-        onMouseDown={(event) => handleTitlebarDrag(tauriRuntime, event)}
-      >
-        <span className="window-chrome-drag" aria-hidden="true" />
-        <WindowControls enabled={tauriRuntime} />
       </div>
 
       <DeviceCodeDialog

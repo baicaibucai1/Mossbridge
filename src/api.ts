@@ -328,7 +328,7 @@ const demoStatus: LauncherStatus = {
   dataRoot: "浏览器预览模式",
   installRoot: "浏览器预览模式",
   instanceId: "default",
-  instanceName: "好友服务器",
+  instanceName: "松林生存服",
   instanceServer: "play.example.com:25565",
   instanceAutoJoin: true,
   javaPath: null,
@@ -345,19 +345,29 @@ const demoSystemMemory: SystemMemory = {
   availableMb: 10 * 1024,
 };
 
+const demoBase: GameInstance = {
+  id: "default",
+  name: demoStatus.instanceName,
+  server: demoStatus.instanceServer,
+  gameRoot: demoStatus.dataRoot,
+  minecraftVersion: demoStatus.gameVersion,
+  loader: { kind: "neoForge", version: "21.1.268" },
+  autoJoin: true,
+  active: true,
+};
+
 const demoInstances: InstanceList = {
-  activeId: "default",
-  installRoot: "浏览器预览模式",
+  activeId: demoBase.id,
+  installRoot: demoStatus.installRoot,
   instances: [
+    demoBase,
     {
-      id: "default",
-      name: "好友服务器",
-      server: "play.example.com:25565",
-      gameRoot: "浏览器预览模式",
-      minecraftVersion: "1.21.1",
-      loader: { kind: "neoForge", version: "21.1.268" },
-      autoJoin: true,
-      active: true,
+      ...demoBase, id: "preview-valley", name: "河谷建筑社", server: "valley.example.com:25565",
+      minecraftVersion: "1.20.4", loader: { kind: "fabric", version: "0.15.7" }, active: false,
+    },
+    {
+      ...demoBase, id: "preview-birch", name: "白桦原野", server: "birch.example.com:25565",
+      minecraftVersion: "1.21.4", loader: null, active: false,
     },
   ],
 };
@@ -593,7 +603,9 @@ export async function clearCurseForgeApiKey(): Promise<CurseForgeKeyStatus> {
 
 export async function switchInstance(id: string): Promise<GameInstance> {
   if (!isTauriRuntime()) {
-    throw new Error("切换实例需要在桌面应用中使用");
+    const next = demoInstances.instances.find((item) => item.id === id);
+    if (!next) throw new Error("示例实例不存在");
+    return { ...next, active: true };
   }
 
   return invoke<GameInstance>("switch_instance", { id });

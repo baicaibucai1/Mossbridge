@@ -298,6 +298,10 @@ export function useModalBehaviour({
 }) {
   const fallbackRef = useRef<HTMLDivElement>(null);
   const scopeRef = dialogRef ?? fallbackRef;
+  const closeHandler = useRef(onClose);
+  useEffect(() => {
+    closeHandler.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) {
@@ -308,7 +312,7 @@ export function useModalBehaviour({
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
-    const focusTarget = initialFocusRef?.current ?? fallbackRef.current;
+    const focusTarget = initialFocusRef?.current ?? scopeRef.current;
     focusTarget?.focus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -317,7 +321,7 @@ export function useModalBehaviour({
           return;
         }
         event.stopPropagation();
-        onClose();
+        closeHandler.current();
         return;
       }
 
@@ -341,7 +345,7 @@ export function useModalBehaviour({
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       const active = document.activeElement as HTMLElement | null;
-      if (event.shiftKey && (active === first || !scope.contains(active))) {
+      if (event.shiftKey && (active === first || active === scope || !scope.contains(active))) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && active === last) {
@@ -356,7 +360,7 @@ export function useModalBehaviour({
       window.removeEventListener("keydown", handleKeyDown, true);
       previouslyFocused?.focus?.();
     };
-  }, [closeOnEscape, initialFocusRef, onClose, open, scopeRef]);
+  }, [closeOnEscape, initialFocusRef, open, scopeRef]);
 }
 
 export function Modal({

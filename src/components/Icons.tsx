@@ -23,9 +23,22 @@ function Icon({ children, ...props }: IconProps) {
 export function PlayIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <path d="M8 5.5v13l10-6.5L8 5.5Z" />
+      <path d="M6 3v18l14-9L6 3Z" />
     </Icon>
   );
+}
+
+export function PlayersIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="9" cy="7" r="4" />
+      <path d="M2 21v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2M16 3.2a4 4 0 0 1 0 7.6M22 21v-2a4 4 0 0 0-3-3.9" />
+    </Icon>
+  );
+}
+
+export function SignalIcon(props: IconProps) {
+  return <Icon {...props}><path d="M3 20v-1m4.5 1v-5m4.5 5v-9m4.5 9V7m4.5 13V3" /></Icon>;
 }
 
 export function DownloadIcon(props: IconProps) {

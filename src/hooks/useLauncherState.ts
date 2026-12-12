@@ -777,7 +777,7 @@ export function useLauncherState(): LauncherController {
 
   const handleSwitchInstance = useCallback(
     async (id: string): Promise<boolean> => {
-      if (!tauriRuntime || instanceBusy) {
+      if (instanceBusy || serverAddressPending) {
         return false;
       }
       if (id === activeInstance?.id) {
@@ -813,7 +813,7 @@ export function useLauncherState(): LauncherController {
       busy,
       instanceBusy,
       phase,
-      tauriRuntime,
+      serverAddressPending,
     ],
   );
 
@@ -1156,7 +1156,7 @@ export function useLauncherState(): LauncherController {
   const javaAvailable = Boolean(status?.javaPath);
   const isRunning = phase === "running";
   const instanceActionsLocked =
-    instanceBusy || busy !== null || phase !== "idle";
+    instanceBusy || busy !== null || phase !== "idle" || serverAddressPending;
   const syncBlocked =
     serverAddressPending ||
     serverSync.phase === "probing" ||
